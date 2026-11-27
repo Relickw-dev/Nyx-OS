@@ -1,0 +1,854 @@
+diff --git a/boot/kernel.lua b/boot/kernel.lua
+--- a/boot/kernel.lua
++++ b/boot/kernel.lua
+@@ -250,4 +250,44 @@
+ local currentProc = nil
+ local klogBuf = {}
++
++-- Explicit preemption boundaries replace source-file-wide watchdog exclusions.
++-- The guard is process-local, nest-safe, and restored on both success and error.
++-- Cobalt supports yielding across pcall, so a blocking syscall may sleep while
++-- its own process remains marked non-preemptible; other processes are unaffected.
++local function withPreemptionDisabled(proc, fn, ...)
++    if type(fn) ~= "function" then
++        error("critical section requires a function", 2)
++    end
++    if type(proc) ~= "table" then
++        return fn(...)
++    end
++
++    local wasDisabled = proc.preemptionDisabled == true
++    proc.preemptionDisabled = true
++    local results = table.pack(pcall(fn, ...))
++    proc.preemptionDisabled = wasDisabled
++
++    if not results[1] then error(results[2], 0) end
++    return table.unpack(results, 2, results.n)
++end
++
++local function withCurrentProcessCritical(fn, ...)
++    return withPreemptionDisabled(currentProc, fn, ...)
++end
++
++local function protectSyscallFunctions(namespace, defaultProc, preemptible)
++    for name, value in pairs(namespace) do
++        if type(value) == "function" and not (preemptible and preemptible[name]) then
++            local original = value
++            namespace[name] = function(...)
++                return withPreemptionDisabled(currentProc or defaultProc, original, ...)
++            end
++        end
++    end
++end
++
++-- Weak identity registry prevents arbitrary caller-provided streams from
++-- spoofing the TTY-only preemptible output path with a public isTTY field.
++local trustedTTYStreams = setmetatable({}, { __mode = "k" })
+ local function klog(level, subsys, msg)
+     local entry = string.format("[%7.2f] [%-5s] [%-6s] %s", uptime(), level, subsys, tostring(msg))
+@@ -363,56 +403,28 @@
+ local HalDiagnosticsFactory = loadKernelComponent("/boot/hal_diagnostics.lua")
+ 
+--- Cobalt supports yielding from count hooks. The feature is enabled only
+--- after a runtime probe confirms hook-yield behavior; getinfo lets us avoid
+--- yielding in the middle of kernel/VFS/TTY critical code. Unsupported hosts
+--- retain cooperative scheduling and are reported as such.
++-- Cobalt supports yielding from count hooks. Enable instruction-budget
++-- preemption only after probing the exact runtime behavior used by NyxOS.
++-- Critical sections are marked explicitly by syscall/VFS/TTY boundaries;
++-- no source path is globally exempt from the watchdog.
+ local watchdogSetHook = type(host.debugSetHook) == "function" and host.debugSetHook or nil
+-local watchdogGetInfo = type(host.debugGetInfo) == "function" and host.debugGetInfo or nil
+ local watchdogHookSupported = false
+ local watchdogHookError = nil
+ local watchdogHookErrorLogged = false
+ local TIME_SLICE_TOKEN = {}
+-
+--- Do not assume that every Lua host permits yielding from a debug hook.
+--- Probe the actual runtime using a short-lived coroutine before enabling it.
+--- debug.getinfo is called through pcall below. In Lua's stack model that
+--- adds a C frame, followed by isKernelCriticalFrame() and this hook. The first
+--- frame whose source can represent the interrupted workload is therefore 4.
+--- Keep this in sync with inspectActiveFrame() in the runtime probe.
+-local WATCHDOG_ACTIVE_FRAME_LEVEL = 4
+-local WATCHDOG_STACK_SCAN_DEPTH = 12
+-local WATCHDOG_CRITICAL_SOURCES = {
+-    ["@/boot/kernel.lua"] = true,
+-    ["@/sys/vfs/init.lua"] = true,
+-    ["@/sys/modules/tty/init.lua"] = true,
+-}
+ 
+ local function probeInstructionHook()
+-    if not watchdogSetHook or not watchdogGetInfo then
+-        return false, "debug hook primitives unavailable"
++    if not watchdogSetHook then
++        return false, "debug.sethook unavailable"
+     end
+ 
+     local marker = {}
+-    local probeFn = function()
+-        local n = 0
+-        while n < 10000 do n = n + 1 end
+-        return "completed-without-hook"
+-    end
+-    local probe = coroutine.create(probeFn)
+-
+-    -- This helper deliberately mirrors the production stack shape:
+-    -- pcall(debug.getinfo) -> helper -> hook -> interrupted Lua function.
+-    -- Compare function identity so a host with different stack-level rules
+-    -- disables preemption instead of enabling an incorrectly classified hook.
+-    local function inspectActiveFrame()
+-        local infoOk, info = pcall(watchdogGetInfo, WATCHDOG_ACTIVE_FRAME_LEVEL, "fS")
+-        if not infoOk or type(info) ~= "table" or info.func ~= probeFn then
+-            error("debug.getinfo cannot identify the interrupted Lua frame", 0)
+-        end
+-        return info
+-    end
+-
++    local probe = coroutine.create(function()
++        local ok = pcall(function()
++            local n = 0
++            while n < 10000 do n = n + 1 end
++        end)
++        return ok
++    end)
+     local hook = function()
+-        inspectActiveFrame()
+         coroutine.yield(marker)
+     end
+@@ -422,44 +434,28 @@
+ 
+     local resumeOk, result = coroutine.resume(probe)
+-    pcall(watchdogSetHook, probe, nil)
+-    if resumeOk and result == marker then
+-        return true
++    local clearOk, clearErr = pcall(watchdogSetHook, probe, nil)
++    if not clearOk then
++        return false, "cannot clear probe hook: " .. tostring(clearErr)
+     end
+     if not resumeOk then return false, tostring(result) end
+-    return false, "debug hook did not yield the probe coroutine"
+-end
+-
+-watchdogHookSupported, watchdogHookError = probeInstructionHook()
+-
+-local function isKernelCriticalFrame()
+-    -- Fail closed: if stack inspection itself fails, do not yield from an
+-    -- unknown kernel context. The runtime probe should make this exceptional.
+-    if not watchdogGetInfo then return true end
+-
+-    -- The process coroutine is entered through one small kernel trampoline.
+-    -- It remains on the stack while user code runs, so ignore that exact
+-    -- function by identity rather than treating every kernel.lua frame as
+-    -- critical. Other kernel/VFS/TTY frames still protect active operations.
+-    local entryWrapper = currentProc and currentProc.entryWrapper or nil
+-    for level = WATCHDOG_ACTIVE_FRAME_LEVEL,
+-        WATCHDOG_ACTIVE_FRAME_LEVEL + WATCHDOG_STACK_SCAN_DEPTH - 1 do
+-        local ok, info = pcall(watchdogGetInfo, level, "fS")
+-        if not ok then return true end
+-        if type(info) ~= "table" then break end
+-
+-        if entryWrapper and info.func == entryWrapper then
+-            -- Frames below the process entry point belong to the resumer, not
+-            -- to this process coroutine, so no further kernel scan is needed.
+-            break
+-        end
+-        if WATCHDOG_CRITICAL_SOURCES[info.source or ""] then
+-            return true
+-        end
++    if result ~= marker then
++        return false, "debug hook did not yield the probe coroutine"
+     end
+-    return false
++
++    -- Verify that the interrupted pcall resumes and completes after hook
++    -- removal. A one-way yield is not sufficient evidence for this runtime.
++    local finishOk, finishResult = coroutine.resume(probe)
++    if not finishOk then return false, tostring(finishResult) end
++    if coroutine.status(probe) ~= "dead" or finishResult ~= true then
++        return false, "probe coroutine did not resume through pcall"
++    end
++    return true
+ end
+ 
++watchdogHookSupported, watchdogHookError = probeInstructionHook()
++
+ local function instructionBudgetHook()
+-    if (currentProc and currentProc.preemptionDisabled) or isKernelCriticalFrame() then return end
++    local active = currentProc
++    if not active or active.preemptionDisabled then return end
+     coroutine.yield(TIME_SLICE_TOKEN)
+ end
+@@ -598,4 +594,5 @@
+         end
+     end
++    protectSyscallFunctions(wrapped, proc)
+     return readonlyView(wrapped)
+ end
+@@ -1084,4 +1081,6 @@
+         proc.resources, rawHandle, path, function()
+             return QuotaManager.release(quotaLease)
++        end, function(fn, ...)
++            return withPreemptionDisabled(currentProc or proc, fn, ...)
+         end)
+     if not tracked then
+@@ -2380,4 +2379,24 @@
+     }
+ 
++    -- These internal operations are made available only to the trusted TTY
++    -- service and are never exported through its public registry API.
++    if proc.serviceName == "tty" and proc.entryPath == "/sys/modules/tty/init.lua" then
++        sys.proc.atomic = function(fn, ...)
++            if type(fn) ~= "function" then
++                error("atomic section requires a function", 2)
++            end
++            return withCurrentProcessCritical(fn, ...)
++        end
++        sys.proc.registerTTYStream = function(stream)
++            if type(stream) ~= "table"
++                or type(stream.write) ~= "function"
++                or type(stream.writeLine) ~= "function" then
++                return false, "Invalid TTY output stream"
++            end
++            trustedTTYStreams[stream] = true
++            return true
++        end
++    end
++
+     sys.io = {
+         pipe = function()
+@@ -3144,5 +3163,5 @@
+             end
+ 
+-            return readonlyView({
++            local httpApi = {
+                 request = requestAsync,
+                 checkURL = checkURLSync,
+@@ -3156,5 +3175,7 @@
+                 end,
+                 websocket = websocketSync,
+-            })
++            }
++            protectSyscallFunctions(httpApi, proc)
++            return readonlyView(httpApi)
+         end,
+     }
+@@ -3186,4 +3207,44 @@
+     }
+ 
++    -- Shared kernel state is protected at syscall boundaries. Pure getters and
++    -- VFS path/metadata queries remain preemptible; mount-table snapshots use
++    -- a separate short critical section inside the VFS.
++    protectSyscallFunctions(sys.log, proc)
++    protectSyscallFunctions(sys.proc, proc, {
++        self = true, watchdogMode = true, resourceStats = true, quotaStats = true,
++        currentPid = true, currentTty = true, isAlive = true, isDirectChild = true,
++        hasCap = true, getCwd = true,
++    })
++    protectSyscallFunctions(sys.io, proc, {
++        write = true, writeLine = true, err = true,
++    })
++    protectSyscallFunctions(sys.ipc, proc)
++    protectSyscallFunctions(sys.lock, proc)
++    protectSyscallFunctions(sys.lib, proc)
++    protectSyscallFunctions(sys.registry, proc)
++    protectSyscallFunctions(sys.fs, proc, {
++        resolve = true, exists = true, isDir = true, list = true,
++        isProtected = true, mounts = true, recoveryStatus = true,
++    })
++    protectSyscallFunctions(sys.hal, proc)
++    protectSyscallFunctions(sys.monitor, proc)
++    protectSyscallFunctions(sys.power, proc)
++
++    -- Only kernel-registered TTY output streams may yield between row commits.
++    -- Pipe and caller-supplied streams retain an atomic write boundary.
++    local function guardNonTTYOutput(method, streamField)
++        local original = sys.io[method]
++        sys.io[method] = function(...)
++            local stream = proc.io[streamField]
++            if stream and trustedTTYStreams[stream] == true then
++                return original(...)
++            end
++            return withPreemptionDisabled(currentProc or proc, original, ...)
++        end
++    end
++    guardNonTTYOutput("write", "stdout")
++    guardNonTTYOutput("writeLine", "stdout")
++    guardNonTTYOutput("err", "stderr")
++
+     return readonlyView(sys)
+ end
+@@ -3326,4 +3387,5 @@
+         name = procName,
+         serviceName = opts.serviceName,
++        entryPath = resolvedTarget,
+         state = "ready",
+         priority = prio,
+@@ -3701,4 +3763,5 @@
+         end,
+         getHardware = function() return HAL.profile, HAL.devices end,
++        withCritical = withCurrentProcessCritical,
+         getResources = collectResourceDiagnostics,
+         getScheduler = function() return ReadyQueue.stats(uptime()) end,
+diff --git a/boot/resource_manager.lua b/boot/resource_manager.lua
+--- a/boot/resource_manager.lua
++++ b/boot/resource_manager.lua
+@@ -269,5 +269,5 @@
+     end
+ 
+-    function Manager.trackHandle(registry, rawHandle, label, onClosed)
++    function Manager.trackHandle(registry, rawHandle, label, onClosed, withCritical)
+         if type(rawHandle) ~= "table" then
+             return nil, "Invalid resource handle"
+@@ -288,33 +288,42 @@
+         local methods = {}
+ 
++        local function critical(fn, ...)
++            if type(withCritical) == "function" then
++                return withCritical(fn, ...)
++            end
++            return fn(...)
++        end
++
+         local function closeUnderlying()
+-            if closeState == "closed" then return true end
+-            if closeState == "closing" then return false, "Handle cleanup is already in progress" end
+-            closeState = "closing"
++            return critical(function()
++                if closeState == "closed" then return true end
++                if closeState == "closing" then return false, "Handle cleanup is already in progress" end
++                closeState = "closing"
+ 
+-            if not rawClosed then
+-                local ok, result, detail = pcall(rawClose)
+-                if not ok or result == false then
+-                    closeState = "failed"
+-                    closeError = tostring(ok and (detail or "Underlying file handle close failed") or result)
+-                    return false, closeError
++                if not rawClosed then
++                    local ok, result, detail = pcall(rawClose)
++                    if not ok or result == false then
++                        closeState = "failed"
++                        closeError = tostring(ok and (detail or "Underlying file handle close failed") or result)
++                        return false, closeError
++                    end
++                    rawClosed = true
+                 end
+-                rawClosed = true
+-            end
+ 
+-            if type(onClosed) == "function" and not callbackCompleted then
+-                local ok, result, detail = pcall(onClosed)
+-                if not ok or result == false then
+-                    closeState = "failed"
+-                    closeError = "Resource release callback failed: "
+-                        .. tostring(ok and (detail or "callback returned false") or result)
+-                    return false, closeError
++                if type(onClosed) == "function" and not callbackCompleted then
++                    local ok, result, detail = pcall(onClosed)
++                    if not ok or result == false then
++                        closeState = "failed"
++                        closeError = "Resource release callback failed: "
++                            .. tostring(ok and (detail or "callback returned false") or result)
++                        return false, closeError
++                    end
++                    callbackCompleted = true
+                 end
+-                callbackCompleted = true
+-            end
+ 
+-            closeState = "closed"
+-            closeError = nil
+-            return true
++                closeState = "closed"
++                closeError = nil
++                return true
++            end)
+         end
+ 
+@@ -339,12 +348,14 @@
+ 
+         local function close()
+-            if closeState == "closed" then return true end
+-            local ok, releaseErr = Manager.release(registry, resourceId, "file handle closed")
+-            if not ok then
+-                closeState = "failed"
+-                closeError = tostring(releaseErr)
+-                return false, closeError
+-            end
+-            return true
++            return critical(function()
++                if closeState == "closed" then return true end
++                local ok, releaseErr = Manager.release(registry, resourceId, "file handle closed")
++                if not ok then
++                    closeState = "failed"
++                    closeError = tostring(releaseErr)
++                    return false, closeError
++                end
++                return true
++            end)
+         end
+ 
+@@ -357,5 +368,5 @@
+                 if type(member) ~= "function" then return member end
+ 
+-                local wrapped = function(...)
++                local function invoke(...)
+                     if closeState ~= "open" then
+                         error("Attempt to use a closed or failed VFS handle", 2)
+@@ -369,4 +380,10 @@
+                     return member(table.unpack(args, 1, args.n))
+                 end
++                local wrapped
++                if key == "read" or key == "readAll" or key == "readLine" then
++                    wrapped = invoke
++                else
++                    wrapped = function(...) return critical(invoke, ...) end
++                end
+                 methods[key] = wrapped
+                 return wrapped
+
+diff --git a/sys/vfs/init.lua b/sys/vfs/init.lua
+--- a/sys/vfs/init.lua
++++ b/sys/vfs/init.lua
+@@ -3,3 +3,10 @@
+ local hostFs = ctx.hostFs
+ 
++local function withCritical(fn, ...)
++    if type(ctx.withCritical) == "function" then
++        return ctx.withCritical(fn, ...)
++    end
++    return fn(...)
++end
++
+ local TMPFS_MAX_BYTES = 262144 -- 256 KB cota anti-OOM pentru /tmp
+@@ -1071,35 +1078,41 @@
+ 
+ local function lookup(absPath)
+-    for _, m in ipairs(mounts) do
+-        if m.path == "/" then
+-            return m.driver, absPath:sub(2), m
+-        elseif absPath == m.path then
+-            return m.driver, "", m
+-        elseif absPath:sub(1, #m.path + 1) == m.path .. "/" then
+-            return m.driver, absPath:sub(#m.path + 2), m
++    return withCritical(function()
++        for _, m in ipairs(mounts) do
++            if m.path == "/" then
++                return m.driver, absPath:sub(2), m
++            elseif absPath == m.path then
++                return m.driver, "", m
++            elseif absPath:sub(1, #m.path + 1) == m.path .. "/" then
++                return m.driver, absPath:sub(#m.path + 2), m
++            end
+         end
+-    end
+-    return nil, ""
++        return nil, ""
++    end)
+ end
+ 
+ local function isMountPoint(absPath)
+-    for _, m in ipairs(mounts) do
+-        if m.path == absPath then return true end
+-    end
+-    return false
++    return withCritical(function()
++        for _, m in ipairs(mounts) do
++            if m.path == absPath then return true end
++        end
++        return false
++    end)
+ end
+ 
+ local function getChildMounts(absDir)
+-    local children = {}
+-    local prefix = (absDir == "/") and "/" or (absDir .. "/")
+-    for _, m in ipairs(mounts) do
+-        if m.path ~= "/" and m.path:sub(1, #prefix) == prefix then
+-            local rest = m.path:sub(#prefix + 1)
+-            local child = rest:match("^([^/]+)")
+-            if child and #child > 0 then
+-                children[child] = true
++    return withCritical(function()
++        local children = {}
++        local prefix = (absDir == "/") and "/" or (absDir .. "/")
++        for _, m in ipairs(mounts) do
++            if m.path ~= "/" and m.path:sub(1, #prefix) == prefix then
++                local rest = m.path:sub(#prefix + 1)
++                local child = rest:match("^([^/]+)")
++                if child and #child > 0 then
++                    children[child] = true
++                end
+             end
+         end
+-    end
+-    return children
++        return children
++    end)
+ end
+@@ -1326,6 +1339,11 @@
+     recoveryStatus = function() return copyRecoveryReport(lastRecovery) end,
+     mounts = function()
++        local snapshot = withCritical(function()
++            local copy = {}
++            for i, m in ipairs(mounts) do copy[i] = m end
++            return copy
++        end)
+         local out = {}
+-        for _, m in ipairs(mounts) do
++        for _, m in ipairs(snapshot) do
+             local item = { path = m.path, fstype = m.fstype, statsAvailable = false }
+             if type(m.driver.stats) == "function" then
+
+diff --git a/sys/modules/tty/init.lua b/sys/modules/tty/init.lua
+--- a/sys/modules/tty/init.lua
++++ b/sys/modules/tty/init.lua
+@@ -19,4 +19,8 @@
+ local tabBounds = {}
+ 
++local function withAtomicTTY(fn, ...)
++    return sys.proc.atomic(fn, ...)
++end
++
+ local function validHex(col, fallback)
+     if type(col) == "string" and #col == 1 and col:match("^[0-9a-fA-F]$") then
+@@ -156,5 +160,7 @@
+     end
+ 
+-    str = tostring(str):gsub("\t", "    ")
++    -- Avoid expanding an unbounded input string up front. Process bounded
++    -- original-text chunks; each row mutation is one short atomic commit.
++    str = tostring(str)
+     local dirty = {}
+     local scrolled = false
+@@ -162,12 +168,48 @@
+ 
+     while pos <= len do
+-        local ctrlPos = str:find("[\r\n]", pos)
+-        local segEnd = ctrlPos and (ctrlPos - 1) or len
++        local chunkEnd = math.min(len, pos + 63)
++        local rawChunk = str:sub(pos, chunkEnd)
++        local localControl = rawChunk:find("[\r\n]")
++        local controlPos = localControl and (pos + localControl - 1) or nil
++        local rawSegmentEnd = localControl and (localControl - 1) or #rawChunk
+ 
+-        if segEnd >= pos then
+-            local seg = str:sub(pos, segEnd):gsub("%c", " ")
++        if rawSegmentEnd > 0 then
++            local seg = rawChunk:sub(1, rawSegmentEnd)
++                :gsub("\t", "    "):gsub("%c", " ")
+             local sPos, sLen = 1, #seg
+             while sPos <= sLen do
+-                if tty.cx > W then
++                local consumed = 0
++                withAtomicTTY(function()
++                    if tty.cx > W then
++                        tty.cx = 1
++                        tty.cy = tty.cy + 1
++                        if tty.cy > VIEW_H then
++                            scrollUpBuffer(tty)
++                            scrolled = true
++                        end
++                    end
++                    local avail = W - tty.cx + 1
++                    local take = math.min(avail, sLen - sPos + 1)
++                    consumed = take
++                    local piece = seg:sub(sPos, sPos + take - 1)
++                    local row = tty.lines[tty.cy]
++                    if row then
++                        normalizeRow(row, W)
++                        local x = tty.cx
++                        row.text = row.text:sub(1, x - 1) .. piece .. row.text:sub(x + take)
++                        row.fg   = row.fg:sub(1, x - 1) .. string.rep(fg, take) .. row.fg:sub(x + take)
++                        row.bg   = row.bg:sub(1, x - 1) .. string.rep(bg, take) .. row.bg:sub(x + take)
++                        tty.cx = x + take
++                        dirty[tty.cy] = true
++                    end
++                end)
++                sPos = sPos + consumed
++            end
++        end
++
++        if controlPos then
++            local ch = str:sub(controlPos, controlPos)
++            withAtomicTTY(function()
++                if ch == "\n" then
+                     tty.cx = 1
+                     tty.cy = tty.cy + 1
+@@ -176,47 +218,23 @@
+                         scrolled = true
+                     end
+-                end
+-                local avail = W - tty.cx + 1
+-                local take = math.min(avail, sLen - sPos + 1)
+-                local piece = seg:sub(sPos, sPos + take - 1)
+-                local row = tty.lines[tty.cy]
+-                if row then
+-                    normalizeRow(row, W)
+-                    local x = tty.cx
+-                    row.text = row.text:sub(1, x - 1) .. piece .. row.text:sub(x + take)
+-                    row.fg   = row.fg:sub(1, x - 1) .. string.rep(fg, take) .. row.fg:sub(x + take)
+-                    row.bg   = row.bg:sub(1, x - 1) .. string.rep(bg, take) .. row.bg:sub(x + take)
+-                    tty.cx = x + take
+-                    dirty[tty.cy] = true
+-                end
+-                sPos = sPos + take
+-            end
+-        end
+-
+-        if ctrlPos then
+-            local ch = str:sub(ctrlPos, ctrlPos)
+-            if ch == "\n" then
+-                tty.cx = 1
+-                tty.cy = tty.cy + 1
+-                if tty.cy > VIEW_H then
+-                    scrollUpBuffer(tty)
+-                    scrolled = true
++                elseif ch == "\r" then
++                    tty.cx = 1
+                 end
+-            elseif ch == "\r" then
+-                tty.cx = 1
+-            end
+-            pos = ctrlPos + 1
++            end)
++            pos = controlPos + 1
+         else
+-            break
++            pos = chunkEnd + 1
+         end
+     end
+ 
+     if tty.id == activeId then
+-        if scrolled then
+-            renderFull()
+-        else
+-            for y in pairs(dirty) do renderLine(tty, y) end
+-            syncCursor()
+-        end
++        withAtomicTTY(function()
++            if scrolled then
++                renderFull()
++            else
++                for y in pairs(dirty) do renderLine(tty, y) end
++                syncCursor()
++            end
++        end)
+     end
+ end
+@@ -438,14 +456,15 @@
+         if not tty or type(y) ~= "number" or y < 1 or y > VIEW_H then return false end
+         if not canAccessTTY(tty) then return false, "Permission denied" end
+-        local raw = tostring(text or ""):gsub("[%c]", " ")
+-        if #raw < W then
+-            raw = raw .. string.rep(" ", W - #raw)
+-        elseif #raw > W then
+-            raw = raw:sub(1, W)
+-        end
++        -- Only one screen row is retained; trim before doing further work.
++        local raw = tostring(text or "")
++        if #raw > W then raw = raw:sub(1, W) end
++        raw = raw:gsub("[%c]", " ")
++        if #raw < W then raw = raw .. string.rep(" ", W - #raw) end
+         local fgStr = sanitizeHexStr(fg, W, "0")
+         local bgStr = sanitizeHexStr(bg, W, "f")
+-        tty.lines[y] = { text = raw, fg = fgStr, bg = bgStr }
+-        if tty.id == activeId then renderLine(tty, y) end
++        withAtomicTTY(function()
++            tty.lines[y] = { text = raw, fg = fgStr, bg = bgStr }
++            if tty.id == activeId then renderLine(tty, y) end
++        end)
+         return true
+     end,
+@@ -500,5 +519,5 @@
+         if not tty then return nil, "Invalid TTY" end
+         if not canAccessTTY(tty) then return nil, "Permission denied" end
+-        return {
++        local stream = {
+             isTTY = true,
+             write = function(str, col)
+@@ -516,4 +535,7 @@
+             close = function() return true end,
+         }
++        local registered, registerErr = sys.proc.registerTTYStream(stream)
++        if not registered then return nil, registerErr end
++        return stream
+     end,
+     readLine = function(id, procSys, history, onOtherMsg, completer)
+@@ -828,4 +850,21 @@
+ }
+ 
++local ATOMIC_TTY_METHODS = {
++    attach = true,
++    attachChild = true,
++    enterAltScreen = true,
++    leaveAltScreen = true,
++    setCursorBlink = true,
++    clear = true,
++    setCursor = true,
++    readLine = true,
++}
++for name in pairs(ATOMIC_TTY_METHODS) do
++    local original = ttyAPI[name]
++    ttyAPI[name] = function(...)
++        return withAtomicTTY(original, ...)
++    end
++end
++
+ local registered, registerErr = sys.registry.register("tty", ttyAPI)
+ if not registered then
+@@ -837,4 +876,5 @@
+ while true do
+     local ev, p1, p2, p3 = sys.proc.yield()
++    withAtomicTTY(function()
+     if ev == "key" then
+         if p1 == K.leftCtrl or p1 == K.rightCtrl then
+@@ -923,3 +963,4 @@
+         notifyResizeAll()
+     end
++    end)
+ end
+
+diff --git a/sys/tests/nyx-watchdog-test.lua b/sys/tests/nyx-watchdog-test.lua
+--- a/sys/tests/nyx-watchdog-test.lua
++++ b/sys/tests/nyx-watchdog-test.lua
+@@ -13,4 +13,8 @@
+     nestedMarker = dir .. "/nested-marker",
+     nestedResult = dir .. "/nested-result",
++    vfsHog = dir .. "/vfs-hog.lua",
++    vfsTick = dir .. "/vfs-tick.lua",
++    vfsMarker = dir .. "/vfs-marker",
++    vfsResult = dir .. "/vfs-result",
+ }
+ 
+@@ -223,4 +227,36 @@
+     )
+ 
++    writeHelper(paths.vfsHog, [[
++        local s, marker, result = ...
++
++        local resolved = s.fs.resolve("/" .. string.rep("a/", 2047))
++        local preempted = type(resolved) == "string" and #resolved > 0
++            and s.fs.exists(marker)
++
++        local h = assert(s.fs.open(result, "w"))
++        h.write(preempted and "preempted" or "not-preempted")
++        h.close()
++
++        s.proc.exit(0)
++    ]])
++
++    writeHelper(paths.vfsTick, [[
++        local s, marker = ...
++
++        local h = assert(s.fs.open(marker, "w"))
++        h.write("ok")
++        h.close()
++
++        s.proc.exit(0)
++    ]])
++
++    runPair(
++        267,
++        paths.vfsHog,
++        paths.vfsTick,
++        paths.vfsMarker,
++        paths.vfsResult
++    )
++
+ end, function(e)
+     return tostring(e)
+diff --git a/sys/tests/nyx-tty-test.lua b/sys/tests/nyx-tty-test.lua
+--- a/sys/tests/nyx-tty-test.lua
++++ b/sys/tests/nyx-tty-test.lua
+@@ -5,4 +5,6 @@
+ local passed = true
+ local childPid
++local watchdogTickerPid
++local watchdogTickerSubscribed = false
+ local altEntered = false
+ local originalX, originalY
+@@ -12,4 +14,6 @@
+ 
+ local childPath = "/tmp/nyx17-background-" .. token .. ".lua"
++local watchdogTickerPath = "/tmp/nyx17-watchdog-" .. token .. ".lua"
++local watchdogTickerTopic = "nyx17_watchdog_" .. token
+ local resultTopic = "nyx17_result_" .. token
+ 
+@@ -34,4 +38,14 @@
+ 
+ local function cleanup()
++    if watchdogTickerPid and sys.proc.isAlive(watchdogTickerPid) then
++        pcall(sys.proc.kill, watchdogTickerPid, sys.signals.SIGKILL)
++    end
++    if watchdogTickerPid then pcall(sys.proc.wait, watchdogTickerPid, 2) end
++    watchdogTickerPid = nil
++    if watchdogTickerSubscribed then
++        pcall(sys.ipc.unsubscribe, watchdogTickerTopic)
++        watchdogTickerSubscribed = false
++    end
++
+     if childPid and sys.proc.isAlive(childPid) then
+         pcall(sys.proc.kill, childPid, sys.signals.SIGKILL)
+@@ -53,6 +67,6 @@
+     end
+ 
+-    if sys.fs.exists(childPath) then
+-        pcall(sys.fs.delete, childPath)
++    for _, path in ipairs({ childPath, watchdogTickerPath }) do
++        if sys.fs.exists(path) then pcall(sys.fs.delete, path) end
+     end
+ end
+@@ -227,4 +241,36 @@
+         == true)
+ 
++    if sys.proc.watchdogMode() == "instruction-hook" then
++        assert(sys.ipc.subscribe(watchdogTickerTopic))
++        watchdogTickerSubscribed = true
++        writeFile(watchdogTickerPath, [[
++            local s, topic = ...
++            s.ipc.send(s.proc.self().ppid, topic, true)
++            s.proc.exit(0)
++        ]])
++        local ticker, tickerErr = sys.proc.spawn(
++            "nyx17_tty_watchdog_tick",
++            watchdogTickerPath,
++            {
++                tty = ttyId,
++                caps = {},
++                args = { watchdogTickerTopic },
++            }
++        )
++        assert(ticker, tostring(tickerErr))
++        watchdogTickerPid = ticker
++
++        local largeWriteOK = tty.write(ttyId, string.rep("X", 16384))
++        check(250, largeWriteOK == true)
++        local tickerMessage = sys.ipc.poll(watchdogTickerTopic)
++        check(253, tickerMessage ~= nil and tickerMessage.payload == true)
++
++        pcall(sys.proc.kill, watchdogTickerPid, sys.signals.SIGKILL)
++        pcall(sys.proc.wait, watchdogTickerPid, 2)
++        watchdogTickerPid = nil
++        pcall(sys.ipc.unsubscribe, watchdogTickerTopic)
++        watchdogTickerSubscribed = false
++    end
++
+     check(229,
+         tty.enterAltScreen(ttyId) == true
+diff --git a/startup.lua b/startup.lua
+--- a/startup.lua
++++ b/startup.lua
+@@ -64,5 +64,4 @@
+ -- Keep these primitives in the private host table; never expose `debug` to apps.
+ local nativeDebugSetHook = (type(_G.debug) == "table") and _G.debug.sethook or nil
+-local nativeDebugGetInfo = (type(_G.debug) == "table") and _G.debug.getinfo or nil
+ 
+ for _, m in ipairs({ "nativePaletteColor", "nativePaletteColour", "screenshot" }) do
+@@ -107,5 +106,4 @@
+     traceback = nativeTraceback,
+     debugSetHook = nativeDebugSetHook,
+-    debugGetInfo = nativeDebugGetInfo,
+     keys = hostKeys,
+     term = nativeTerm,
