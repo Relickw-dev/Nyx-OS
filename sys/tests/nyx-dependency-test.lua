@@ -85,13 +85,15 @@ local runOK, runError = xpcall(function()
 
     check(86, true)
 
-    local manifest = loadModule(
-        "/etc/modules.lua",
-        {}
-    )
-
-    assert(type(manifest) == "table",
-        "!")
+    local managerFactory = loadModule("/boot/manifest_manager.lua", {
+        type = type, error = error, pairs = pairs, ipairs = ipairs, next = next,
+        getmetatable = getmetatable, tostring = tostring, pcall = pcall,
+        tonumber = tonumber, string = string, table = table, math = math,
+    })
+    local manifestManager = managerFactory()
+    local manifestSource = readSource("/etc/modules.json")
+    local manifest, manifestErr = manifestManager.parseJSON(manifestSource)
+    assert(type(manifest) == "table", tostring(manifestErr))
 
     local serviceOrder = {}
     local services = {}

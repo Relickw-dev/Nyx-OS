@@ -1,11 +1,31 @@
 -- /bin/nyx-debug.lua
--- NyxOS unified diagnostics runner.
--- Run from the maintenance shell on TTY4: sudo nyx-debug
--- Child tests execute in separate processes with only their declared capabilities.
 
 local sys = ...
 local me = sys.proc.self()
 local ttyId = me.tty or 1
+local keymapLoaded, keymapLibrary = pcall(sys.lib.require, "keymap")
+if not keymapLoaded or type(keymapLibrary) ~= "table" or keymapLibrary.apiVersion ~= 1
+    or type(keymapLibrary.create) ~= "function" then
+    sys.io.err("nyx-debug: shared keymap engine unavailable: " .. tostring(keymapLibrary))
+    sys.proc.exit(1)
+    return
+end
+local keys = sys.keys or {}
+local keymap, keymapErr = keymapLibrary.create(keys, {
+    profile = "diagnostic",
+    contexts = { "browse" },
+    bindings = {
+        { id = "diagnostic.quit.legacy.lower", action = "app.quit", input = "char", value = "q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Cancel diagnostics", hint = "q" },
+        { id = "diagnostic.quit.legacy.upper", action = "app.quit", input = "char", value = "Q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Cancel diagnostics", hint = "Q" },
+    },
+})
+if not keymap then
+    sys.io.err("nyx-debug: keymap initialization failed: " .. tostring(keymapErr))
+    sys.proc.exit(1)
+    return
+end
 
 local EXIT_PASS = 0
 local EXIT_FAIL = 1
@@ -20,8 +40,16 @@ local MAX_RECENT_LINE_BYTES = 180
 
 local suite = {
     { id = "boot-integrity", path = "/sys/tests/nyx-boot-integrity.lua", timeout = 45, monitorRead = true },
+    { id = "build-manifest", path = "/sys/tests/nyx-build-manifest-test.lua", timeout = 45, monitorRead = true },
+    { id = "commandbar", path = "/sys/tests/nyx-commandbar-test.lua", timeout = 30 },
+    { id = "keymap", path = "/sys/tests/nyx-keymap-test.lua", timeout = 30 },
+    { id = "keymap-apps", path = "/sys/tests/nyx-keymap-apps-test.lua", timeout = 30 },
+    { id = "tty-input", path = "/sys/tests/nyx-tty-input-test.lua", timeout = 30 },
+    { id = "shell-commands", path = "/sys/tests/nyx-shell-command-test.lua", timeout = 45 },
+    { id = "man-ui", path = "/sys/tests/nyx-man-ui-test.lua", timeout = 45 },
     { id = "dependency", path = "/sys/tests/nyx-dependency-test.lua", timeout = 60 },
     { id = "ipc", path = "/sys/tests/nyx-ipc-test.lua", timeout = 90 },
+    { id = "ipc-lifecycle", path = "/sys/tests/nyx-ipc-lifecycle-test.lua", timeout = 90, signal = true, procInspect = true, monitorRead = true },
     { id = "fault-isolation", path = "/sys/tests/nyx-fault-test.lua", timeout = 60, procInspect = true, monitorRead = true },
     { id = "scheduler", path = "/sys/tests/nyx-scheduler-test.lua", timeout = 90, procInspect = true, monitorRead = true },
     { id = "watchdog", path = "/sys/tests/nyx-watchdog-test.lua", timeout = 90 },
@@ -31,6 +59,14 @@ local suite = {
     { id = "recovery", path = "/sys/tests/nyx-recovery-test.lua", timeout = 90, fsSys = true },
     { id = "replace", path = "/sys/tests/nyx-replace-test.lua", timeout = 90, fsSys = true },
     { id = "resources", path = "/sys/tests/nyx-resource-test.lua", timeout = 90 },
+    { id = "resource-consistency", path = "/sys/tests/nyx-resource-consistency-test.lua", timeout = 90, monitorRead = true },
+    { id = "stability-stress", path = "/sys/tests/nyx-stability-stress.lua", timeout = 180, signal = true, monitorRead = true },
+    { id = "peripheral-recovery", path = "/sys/tests/nyx-peripheral-recovery-stress.lua", timeout = 90 },
+    { id = "hal-hotplug", path = "/sys/tests/nyx-hal-hotplug-test.lua", timeout = 60 },
+    { id = "process-catalog", path = "/sys/tests/nyx-process-catalog-test.lua", timeout = 45 },
+    { id = "lock-timeout", path = "/sys/tests/nyx-lock-timeout-test.lua", timeout = 30 },
+    { id = "timeout-policy", path = "/sys/tests/nyx-timeout-policy-test.lua", timeout = 45, signal = true, procInspect = true },
+    { id = "pipe-lifecycle", path = "/sys/tests/nyx-pipe-lifecycle-test.lua", timeout = 60, signal = true, procInspect = true, monitorRead = true },
     { id = "sigkill-cleanup", path = "/sys/tests/nyx-sigkill-cleanup.lua", timeout = 120, procInspect = true, monitorRead = true },
     { id = "vfs-security", path = "/sys/tests/nyx-vfs-security.lua", timeout = 120, fsSys = true },
     { id = "tty", path = "/sys/tests/nyx-tty-test.lua", timeout = 90, foreground = true },
@@ -140,8 +176,8 @@ end
 local function readSource(path)
     local handle, openErr = sys.fs.open(path, "r")
     if not handle then return nil, "open failed: " .. tostring(openErr) end
-    local readOK, source = pcall(handle.readAll)
-    local closeOK, closeResult = pcall(handle.close)
+    local readOK, source = pcall(function() return handle.readAll() end)
+    local closeOK, closeResult = pcall(function() return handle.close() end)
     if not readOK then return nil, "read failed: " .. tostring(source) end
     if not closeOK or closeResult == false then
         return nil, "close failed: " .. tostring(closeResult)
@@ -191,14 +227,22 @@ local function bindUi()
     if type(uiLibrary) ~= "table" then
         return false, "Cannot load /lib/ui.lua: " .. tostring(libErr)
     end
-    if uiLibrary.version ~= "1.4.1" or type(uiLibrary.create) ~= "function" then
-        return false, "Shared UI library is stale; expected /lib/ui.lua v1.4.1 (reboot to clear the kernel library cache)"
+    if uiLibrary.apiVersion ~= 1 or type(uiLibrary.create) ~= "function" then
+        return false, "Incompatible shared UI library: expected API version 1, found "
+            .. tostring(uiLibrary.apiVersion)
     end
 
     local instance, createErr = uiLibrary.create(tty, ttyId)
     if not instance then return false, "UI initialization failed: " .. tostring(createErr) end
-    if type(instance.drawProgress) ~= "function" then
-        return false, "Shared UI library does not expose drawProgress()"
+
+    local requiredMethods = {
+        "beginFrame", "drawCommandBar", "drawKeyValue", "drawList", "drawMessage",
+        "drawProgress", "drawSection", "getSize", "setCursorBlink",
+    }
+    for _, methodName in ipairs(requiredMethods) do
+        if type(instance[methodName]) ~= "function" then
+            return false, "Shared UI API v1 is missing " .. methodName .. "()"
+        end
     end
     ui = instance
     return true
@@ -329,8 +373,22 @@ local function renderFrame(currentIndex, phase)
         if messageOK == false then return false, "drawMessage: " .. tostring(messageErr) end
     end
 
-    local footerOK, footerErr = ui:drawFooter("Ctrl+C: cancel | Report: " .. logPath)
-    if footerOK == false then return false, "drawFooter: " .. tostring(footerErr) end
+    local footerOK, footerErr = ui:drawCommandBar(height, {
+        {
+            id = "cancel", action = "app.quit", label = "Cancel",
+            shortcut = keymap:getHint("app.quit") or "q",
+            compactLabel = "Cancel", priority = 100,
+        },
+        {
+            id = "interrupt", label = "Interrupt", shortcut = "Ctrl+C",
+            compactLabel = "Stop", static = true, priority = 90,
+        },
+        {
+            id = "report", label = "Report saved", compactLabel = "Report",
+            static = true, priority = 10,
+        },
+    })
+    if footerOK == false then return false, "drawCommandBar: " .. tostring(footerErr) end
     return true
 end
 
@@ -356,9 +414,8 @@ local function handleMessage(message)
             cancelReason = message.payload.name or tostring(signal)
         end
     elseif message.topic == "tty.input" and type(message.payload) == "table" then
-        local payload = message.payload
-        if payload.ev == "char" and type(payload.p1) == "string"
-            and payload.p1:lower() == "q" then
+        local status, action = keymap:resolve(message.payload, { shiftFallback = true })
+        if status == "matched" and action.id == "app.quit" then
             cancelRequested = true
             cancelReason = "q"
         end
@@ -504,6 +561,7 @@ local function runTest(index)
     local pid, spawnErr = sys.proc.spawn("nyx-dbg-" .. test.id, test.path, {
         tty = ttyId,
         caps = caps,
+        args = test.foreground and { "--nyx-debug-foreground-gate" } or nil,
         io = { stdout = stdout, stderr = stderr },
     })
 
@@ -522,9 +580,6 @@ local function runTest(index)
     local waitOK, exitCode, exitErr = nil, nil, nil
     local executionOK, executionErr = xpcall(function()
         if test.foreground then
-            -- The TTY API deliberately has one alternate-screen snapshot per TTY.
-            -- Suspend our own snapshot so the TTY test can exercise its complete
-            -- enter/leave lifecycle without consuming the diagnostic UI snapshot.
             if enteredAltScreen then
                 local leaveOK, leaveResult, leaveErr = pcall(tty.leaveAltScreen, ttyId)
                 if not leaveOK or leaveResult ~= true then
@@ -538,6 +593,12 @@ local function runTest(index)
                 error("TTY foreground handoff failed: " .. tostring(transferDetail or transferResult))
             end
             ttyForegroundChild = true
+            local gateOK, gateResult, gateErr = pcall(sys.ipc.send,
+                pid, "nyx-debug.foreground-ready", { pid = pid })
+            if not gateOK or gateResult ~= true then
+                error("cannot release foreground diagnostic gate: "
+                    .. tostring(gateErr or gateResult))
+            end
             addRecentLine("TTY foreground delegated to PID " .. tostring(pid))
         end
 

@@ -5,7 +5,6 @@ local normalPid, idlePid
 local workerPath = "/tmp/nyx-scheduler-worker-" .. parentPid .. ".lua"
 
 local passed = true
-local skipped = false
 
 local function log(s)
     sys.io.writeLine(tostring(s), "e")
@@ -45,8 +44,7 @@ end
 local mode = sys.proc.watchdogMode()
 
 if mode ~= "instruction-hook" then
-    log("S")
-    
+    log("SKIP scheduler: requires instruction-hook watchdog; active mode=" .. tostring(mode))
     sys.proc.exit(77)
     return
 end
@@ -64,11 +62,13 @@ local workerSource = [[
 
     local deadline = s.time.uptime() + duration
     local iterations = 0
+    local checkInterval = 25000
 
-    
-    
-    while s.time.uptime() < deadline do
-        iterations = iterations + 1
+    while true do
+        for _ = 1, checkInterval do
+            iterations = iterations + 1
+        end
+        if s.time.uptime() >= deadline then break end
     end
 
     s.proc.exit(0)
@@ -108,25 +108,32 @@ local runOK, runError = xpcall(function()
     assert(normal, "!")
     assert(idle, "!")
 
-    log("p=" .. tostring(normal.priority))
-    log("r=" .. tostring(normal.resumes))
-    log("h=" .. tostring(normal.hogWarnings))
-    log("q=" .. tostring(normal.readyQueued))
+    log("normal.priority=" .. tostring(normal.priority))
+    log("normal.resumes=" .. tostring(normal.resumes))
+    log("normal.hogWarnings=" .. tostring(normal.hogWarnings))
+    log("normal.watchdogOverruns=" .. tostring(normal.watchdogOverruns))
+    log("normal.watchdogPreemptions=" .. tostring(normal.watchdogPreemptions))
+    log("normal.watchdogMaxDeferredHooks=" .. tostring(normal.watchdogMaxDeferredHooks))
+    log("normal.readyQueued=" .. tostring(normal.readyQueued))
 
-    log("p=" .. tostring(idle.priority))
-    log("e=" .. tostring(idle.effectivePriority))
-    log("r=" .. tostring(idle.resumes))
-    log("w=" .. tostring(idle.maxReadyWaitMs))
-    log("q=" .. tostring(idle.readyQueued))
+    log("idle.priority=" .. tostring(idle.priority))
+    log("idle.effectivePriority=" .. tostring(idle.effectivePriority))
+    log("idle.resumes=" .. tostring(idle.resumes))
+    log("idle.maxReadyWaitMs=" .. tostring(idle.maxReadyWaitMs))
+    log("idle.watchdogOverruns=" .. tostring(idle.watchdogOverruns))
+    log("idle.watchdogPreemptions=" .. tostring(idle.watchdogPreemptions))
+    log("idle.watchdogMaxDeferredHooks=" .. tostring(idle.watchdogMaxDeferredHooks))
+    log("idle.readyQueued=" .. tostring(idle.readyQueued))
 
-    if normal.priority ~= sys.priority.NORMAL
-        or normal.hogWarnings >= 3 then
+    local normalNotDemoted =
+        normal.priority == sys.priority.NORMAL
+        and normal.hogWarnings == 0
+        and normal.watchdogOverruns == 0
 
-        skipped = true
-        log("S")
-        
-        return
-    end
+    local normalWasPreempted =
+        normal.watchdogHooked == true
+        and normal.watchdogPreemptions > 0
+        and normal.watchdogMaxDeferredHooks < 8
 
     local normalActive =
         normal.priority == sys.priority.NORMAL
@@ -147,6 +154,29 @@ local runOK, runError = xpcall(function()
     local noRealtimeEscalation =
         idle.priority == sys.priority.IDLE
         and idle.effectivePriority ~= sys.priority.REALTIME
+
+    check(
+        150,
+        normalNotDemoted,
+        "priority=" .. tostring(normal.priority)
+            .. " warnings=" .. tostring(normal.hogWarnings)
+            .. " overruns=" .. tostring(normal.watchdogOverruns)
+    )
+
+    check(
+        183,
+        normalWasPreempted,
+        "hooked=" .. tostring(normal.watchdogHooked)
+            .. " preemptions=" .. tostring(normal.watchdogPreemptions)
+            .. " deferred=" .. tostring(normal.watchdogMaxDeferredHooks)
+    )
+
+    check(
+        184,
+        idle.watchdogOverruns == 0 and idle.hogWarnings == 0,
+        "idle warnings=" .. tostring(idle.hogWarnings)
+            .. " overruns=" .. tostring(idle.watchdogOverruns)
+    )
 
     check(
         151,
@@ -198,13 +228,9 @@ if not runOK then
     passed = false
 end
 
-if skipped then
-    
-    sys.proc.exit(77)
-elseif passed and runOK then
+if passed and runOK then
 
 else
-    
     sys.proc.exit(1)
 end
 

@@ -1,5 +1,5 @@
 -- /boot/ipc_utils.lua | Bounded IPC Payload Validation v0.3.0
--- Copy-only IPC payloads prevent shared mutable tables across processes.
+-- NYXOS-FILE id=ipc_utils kind=factory abi=2 build=nyxos-0.5.23
 
 return function(options)
     if options ~= nil and type(options) ~= "table" then

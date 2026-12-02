@@ -1,13 +1,20 @@
 -- /bin/sysmon.lua | NyxOS System Monitor v0.5.0.2
--- Read-only dashboard backed by kernel, HAL, VFS and supervisor snapshots.
 
 local sys = ...
 local layout = sys.lib.require("sysmon_layout")
 local uiLibrary = sys.lib.require("ui")
+local keymapLoaded, keymapLibrary = pcall(sys.lib.require, "keymap")
+if not keymapLoaded or type(keymapLibrary) ~= "table" or keymapLibrary.apiVersion ~= 1
+    or type(keymapLibrary.create) ~= "function" then
+    sys.io.err("sysmon: shared keymap engine unavailable: " .. tostring(keymapLibrary))
+    sys.proc.exit(1)
+    return
+end
 local tty = sys.registry.get("tty")
 local me = sys.proc.self()
 local ttyId = me.tty or 1
 local ui = nil
+local uiTheme = nil
 
 if not tty then
     sys.io.err("sysmon: TTY service unavailable")
@@ -32,18 +39,53 @@ local enteredAlt = false
 local active = true
 local keys = sys.keys or {}
 local compactLayout = false
--- NyxOS names the reserved-word key `endKey`; older/host key maps may
--- expose it as `end`. Accept both without requiring a kernel API change.
-local endKey = keys["end"] or keys.endKey
 local pageViewData = {}
+local keymap, keymapErr = keymapLibrary.create(keys, {
+    profile = "monitor",
+    contexts = { "browse" },
+    bindings = {
+        { id = "monitor.page.select.11.key", action = "page.select", input = "key", key = "h",
+            value = 11, contexts = { "browse" }, repeatPolicy = "edge",
+            description = "Select hardware events page", hint = "h" },
+        { id = "monitor.page.select.11.char", action = "page.select", input = "char", value = "h",
+            contexts = { "browse" }, repeatPolicy = "edge",
+            description = "Select hardware events page", hint = "h" },
+        { id = "monitor.quit.legacy.lower", action = "app.quit", input = "char", value = "q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Quit sysmon", hint = "q" },
+        { id = "monitor.quit.legacy.upper", action = "app.quit", input = "char", value = "Q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Quit sysmon", hint = "Q" },
+    },
+})
+if not keymap then
+    sys.io.err("sysmon: keymap initialization failed: " .. tostring(keymapErr))
+    sys.proc.exit(1)
+    return
+end
 
 sys.proc.trap(sys.signals.SIGINT, true)
 sys.ipc.subscribe("tty.ready")
 
 local function bindUi()
+    if uiLibrary.apiVersion ~= 1 then
+        return false, "incompatible shared UI library API: expected version 1"
+    end
     local instance, err = uiLibrary.create(tty, ttyId)
     if not instance then return false, err end
+    local requiredMethods = {
+        "beginFrame", "drawCommandBar", "drawMessage", "drawRow", "getSize", "getTheme",
+    }
+    for _, methodName in ipairs(requiredMethods) do
+        if type(instance[methodName]) ~= "function" then
+            return false, "Shared UI API v1 is missing " .. methodName .. "()"
+        end
+    end
     ui = instance
+    uiTheme = ui:getTheme()
+    if type(uiTheme) ~= "table" then
+        ui = nil
+        uiTheme = nil
+        return false, "Shared UI library returned an invalid theme"
+    end
     return true
 end
 
@@ -54,9 +96,17 @@ if not uiOk then
     return
 end
 
-local function drawRow(y, text, fg, bg)
-    if y < 1 then return end
-    return ui:drawRow(y, text, { fg = fg or "0", bg = bg or "f" })
+local function drawRow(y, text, fg)
+    return ui:drawRow(y, text, {
+        fg = layout.resolveForeground(fg, uiTheme),
+        bg = uiTheme.background,
+    })
+end
+
+local function requireUiSuccess(operation, ok, detail)
+    if ok ~= true then
+        error(operation .. " failed: " .. tostring(detail or "unknown UI error"))
+    end
 end
 
 local function safeNumber(value, decimals)
@@ -715,9 +765,6 @@ local function renderResources(data, rows)
     addRow(rows, "Note: accounting is not the Lua heap size", "8")
 end
 
--- Collect page-specific service/HAL/VFS data once per refresh cycle. Rendering
--- and terminal resize are then pure transformations of cached snapshots and
--- never repeat RPCs, peripheral inventory calls, or VFS diagnostics.
 local function samplePageViewData()
     pageViewData = {}
 
@@ -805,12 +852,11 @@ end
 
 local function reattachTTY()
     local current = sys.registry.get("tty")
-    if not current then return false end
+    if not current then return false, "TTY service unavailable" end
     tty = current
     local ok, err = bindUi()
     if not ok then return false, err end
     enteredAlt = tty.enterAltScreen and tty.enterAltScreen(ttyId) == true or false
-    tty.setCursorBlink(ttyId, false)
     return true
 end
 
@@ -836,14 +882,13 @@ local function buildRows(data, width)
     return layout.wrapRows(rows, width)
 end
 
--- Draw the current cached view only. Scrolling changes the viewport, not the
--- sampled kernel metrics; this avoids making cumulative counters appear to
--- jump simply because the user moves through a long page.
 local function renderFrame()
-    local width, height = tty.getSize()
+    local width, height, sizeErr = ui:getSize()
+    if not width or not height then
+        error("getSize failed: " .. tostring(sizeErr or "invalid TTY dimensions"))
+    end
     width = math.max(1, math.floor(tonumber(width) or 1))
     height = math.max(1, math.floor(tonumber(height) or 1))
-    ui:clear()
 
     local header
     if layout.isCompact(width) then
@@ -852,27 +897,45 @@ local function renderFrame()
         header = string.format("NYXOS SYSMON 0.5.0.2 | %s | page %d/%d",
             PAGE_NAMES[page], page, #PAGE_NAMES)
     end
-    ui:drawHeader(layout.fit(header, width), nil, { fg = "9", bg = "f" })
+    if cachedError and height == 2 then header = header .. " | ERROR" end
+
+    local frameOK, frameErr = ui:beginFrame(layout.fit(header, width))
+    requireUiSuccess("beginFrame", frameOK, frameErr)
+
+    if height == 1 then
+        local status = cachedError and "SYSMON ERROR" or header
+        local statusOK, statusErr = ui:drawMessage(1, layout.fit(status, width),
+            cachedError and "error" or "muted")
+        requireUiSuccess("drawMessage", statusOK, statusErr)
+        return true
+    end
+
     if cachedError then
-        drawRow(3, "Kernel monitoring error: " .. cachedError, "e", "f", width)
         scrollOffset = 0
+        if height >= 3 then
+            local messageOK, messageErr = ui:drawMessage(2,
+                "Kernel monitoring error: " .. tostring(cachedError), "error")
+            requireUiSuccess("drawMessage", messageOK, messageErr)
+        end
     else
         local available = math.max(0, height - 2)
         local maxOffset = math.max(0, #cachedRows - available)
         scrollOffset = math.max(0, math.min(scrollOffset, maxOffset))
         for i = 1, available do
             local row = cachedRows[scrollOffset + i]
-            if row then drawRow(i + 1, row.text, row.fg, "f", width) end
+            if row then
+                local rowOK, rowErr = drawRow(i + 1, row.text, row.fg)
+                requireUiSuccess("drawRow", rowOK, rowErr)
+            end
         end
     end
 
-    -- One persistent navigation bar for every page and scroll position.
-    -- Inverse colors distinguish the footer from data without changing layout.
-    ui:drawFooter(layout.footerText(width), { fg = "f", bg = "8" })
+    local footerOK, footerErr = ui:drawCommandBar(height,
+        layout.footerCommands(keymap:getHints()))
+    requireUiSuccess("drawCommandBar", footerOK, footerErr)
+    return true
 end
 
--- Refresh the read-only snapshot and rebuild rows only when data is due or
--- the selected page changes. Input used only for scrolling calls renderFrame.
 local function refreshAndRender()
     local data, err = snapshot()
     cachedError = err
@@ -880,7 +943,10 @@ local function refreshAndRender()
     cachedRows = {}
     if not err then
         samplePageViewData()
-        local width = tty.getSize()
+        local width, _, sizeErr = ui:getSize()
+        if not width then
+            error("getSize failed while building rows: " .. tostring(sizeErr or "invalid TTY dimensions"))
+        end
         cachedRows = buildRows(data, width)
     end
     renderFrame()
@@ -896,18 +962,8 @@ local function selectPage(target)
     return true
 end
 
-local pageKeyMap = {}
-local pageKeyNames = { "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" }
-for index, name in ipairs(pageKeyNames) do
-    local code = keys[name]
-    if type(code) == "number" then pageKeyMap[code] = index end
-end
-if type(keys.zero) == "number" then pageKeyMap[keys.zero] = 10 end
-
 local okRun, runErr = xpcall(function()
     enteredAlt = tty.enterAltScreen and tty.enterAltScreen(ttyId) == true or false
-    if not enteredAlt then tty.clear(ttyId) end
-    tty.setCursorBlink(ttyId, false)
     refreshAndRender()
     local nextRefresh = sys.time.uptime() + REFRESH_SECONDS
 
@@ -922,61 +978,57 @@ local okRun, runErr = xpcall(function()
                 if message.topic == "proc.signal" then
                     active = false
                 elseif message.topic == "tty.ready" then
-                    if reattachTTY() then refreshAndRender() end
+                    local attached, attachErr = reattachTTY()
+                    if not attached then error("TTY reattach failed: " .. tostring(attachErr)) end
+                    refreshAndRender()
                     nextRefresh = sys.time.uptime() + REFRESH_SECONDS
                 elseif message.topic == "tty.input" and type(message.payload) == "table" then
                     local input = message.payload
-                    if input.ev == "char" and type(input.p1) == "string" then
-                        -- Digit shortcuts are deliberately not handled from
-                        -- char events: CC:Tweaked may repeat chars while a key
-                        -- is held. Page selection is edge-triggered below.
-                        if keys.h == nil and input.p1:lower() == "h" then
-                            if selectPage(11) then nextRefresh = sys.time.uptime() + REFRESH_SECONDS end
-                        elseif keys.q == nil and input.p1:lower() == "q" then
-                            active = false
-                        end
-                    elseif input.ev == "key" then
-                        local isHeld = input.p2 == true
-                        local targetPage = pageKeyMap[input.p1]
-                        if not isHeld and targetPage then
-                            if selectPage(targetPage) then nextRefresh = sys.time.uptime() + REFRESH_SECONDS end
-                        elseif not isHeld and keys.h ~= nil and input.p1 == keys.h then
-                            if selectPage(11) then nextRefresh = sys.time.uptime() + REFRESH_SECONDS end
-                        elseif not isHeld and keys.q ~= nil and input.p1 == keys.q then
-                            active = false
-                        else
+                    if input.ev == "key" or input.ev == "char" then
+                        local status, action = keymap:resolve(input, { shiftFallback = true })
+                        if status == "matched" then
                             local changed = false
                             local pageChanged = false
-                            if input.p1 == keys.up then
-                                scrollOffset = math.max(0, scrollOffset - 3)
-                                changed = true
-                            elseif input.p1 == keys.down then
-                                scrollOffset = scrollOffset + 3
-                                changed = true
-                            elseif input.p1 == keys.pageUp then
-                                scrollOffset = math.max(0, scrollOffset - 8)
-                                changed = true
-                            elseif input.p1 == keys.pageDown then
-                                scrollOffset = scrollOffset + 8
-                                changed = true
-                            elseif input.p1 == keys.home then
-                                scrollOffset = 0
-                                changed = true
-                            elseif endKey ~= nil and input.p1 == endKey then
-                                scrollOffset = 1000000000
-                                changed = true
-                            elseif input.p1 == keys.left then
+                            if action.id == "app.quit" then
+                                active = false
+                            elseif action.id == "page.select" then
+                                if selectPage(tonumber(action.value)) then
+                                    changed = true
+                                    pageChanged = true
+                                end
+                            elseif action.id == "page.previous" then
                                 page = page > 1 and page - 1 or #PAGE_NAMES
                                 scrollOffset = 0
                                 changed = true
                                 pageChanged = true
-                            elseif input.p1 == keys.right then
+                            elseif action.id == "page.next" then
                                 page = page < #PAGE_NAMES and page + 1 or 1
                                 scrollOffset = 0
                                 changed = true
                                 pageChanged = true
+                            elseif action.id == "view.refresh" then
+                                refreshAndRender()
+                                nextRefresh = sys.time.uptime() + REFRESH_SECONDS
+                            elseif action.id == "nav.up" then
+                                scrollOffset = math.max(0, scrollOffset - 3)
+                                changed = true
+                            elseif action.id == "nav.down" then
+                                scrollOffset = scrollOffset + 3
+                                changed = true
+                            elseif action.id == "view.page_up" then
+                                scrollOffset = math.max(0, scrollOffset - 8)
+                                changed = true
+                            elseif action.id == "view.page_down" then
+                                scrollOffset = scrollOffset + 8
+                                changed = true
+                            elseif action.id == "view.top" then
+                                scrollOffset = 0
+                                changed = true
+                            elseif action.id == "view.bottom" then
+                                scrollOffset = 1000000000
+                                changed = true
                             end
-                            if changed then
+                            if changed and active then
                                 if pageChanged then
                                     refreshAndRender()
                                     nextRefresh = sys.time.uptime() + REFRESH_SECONDS
@@ -990,7 +1042,11 @@ local okRun, runErr = xpcall(function()
                         renderFrame()
                     elseif input.ev == "term_resize" then
                         if not cachedError and cachedData then
-                            local width = tty.getSize()
+                            local width, _, sizeErr = ui:getSize()
+                            if not width then
+                                error("getSize failed after terminal resize: "
+                                    .. tostring(sizeErr or "invalid TTY dimensions"))
+                            end
                             cachedRows = buildRows(cachedData, width)
                         end
                         renderFrame()

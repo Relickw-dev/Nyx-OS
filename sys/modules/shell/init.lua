@@ -1,17 +1,159 @@
--- /sys/modules/shell/init.lua | NyxOS Bash-like Modular Shell v0.2.9 (Diagnostic ACL)
+-- /sys/modules/shell/init.lua | NyxOS Modular Shell v0.3.0 (Session Job Control)
 local sys = ...
 local me = sys.proc.self()
 local id = me.tty or 1
 local hasFsSys = (sys.proc.hasCap(me.pid, "fs_sys") == true)
 local tty = nil
 
--- Shell-ul capteaza SIGINT ca Ctrl+C sa anuleze linia, nu sa omoare shell-ul
+local function makeTtyStream(defaultFg)
+    return {
+        isTTY = true,
+        write = function(value, color)
+            local current = sys.registry.get("tty")
+            if current then return current.write(id, value, color or defaultFg or "0", "f") end
+            return false, "TTY unavailable"
+        end,
+        writeLine = function(value, color)
+            local current = sys.registry.get("tty")
+            if current then return current.writeln(id, value, color or defaultFg or "0", "f") end
+            return false, "TTY unavailable"
+        end,
+        close = function() return true end,
+    }
+end
+
+local backgroundSink = {
+    isTTY = false,
+    write = function() return true end,
+    writeLine = function() return true end,
+    close = function() return true end,
+}
+
+local function makeJobOutputRouter(foregroundTarget)
+    local currentTarget = backgroundSink
+    local router = { isTTY = false }
+    router.write = function(value, color)
+        return currentTarget.write(value, color)
+    end
+    router.writeLine = function(value, color)
+        return currentTarget.writeLine(value, color)
+    end
+    router.close = function() return true end
+    router.setForeground = function()
+        currentTarget = foregroundTarget
+        router.isTTY = foregroundTarget.isTTY == true
+        return true
+    end
+    router.setBackground = function()
+        currentTarget = backgroundSink
+        router.isTTY = false
+        return true
+    end
+    return router
+end
+
+local function setJobOutputMode(job, foreground)
+    if not job or type(job.ioRouters) ~= "table" then return end
+    for _, router in pairs(job.ioRouters) do
+        local method = foreground and router.setForeground or router.setBackground
+        if type(method) == "function" then
+            local ok, result = pcall(method)
+            if not ok or result == false then
+                if sys.log and sys.log.warn then
+                    sys.log.warn("SHELL", "Cannot switch background job IO route: "
+                        .. tostring(ok and "route rejected" or result))
+                end
+            end
+        end
+    end
+end
+
 sys.proc.trap(sys.signals.SIGINT, true)
 sys.ipc.subscribe("tty.ready")
 sys.ipc.subscribe("proc.exit")
 
--- Evidenta job-urilor background cu redirectionare (inchide fileHandle fara spawn de functie)
 local bgJobs = {}
+local completedJobs = {}
+local nextJobId = 1
+local MAX_COMPLETED_JOBS = 32
+local history = {}
+
+local function closeBackgroundJobResources(job)
+    if not job or not job.fileHandle then return true end
+    local handle = job.fileHandle
+    local lookupOK, closeMethod = pcall(function() return handle.close end)
+    if not lookupOK or type(closeMethod) ~= "function" then
+        return false, tostring(lookupOK and "redirect handle has no close()" or closeMethod)
+    end
+    local ok, result, detail = pcall(closeMethod)
+    if not ok then return false, tostring(result) end
+    if result == false then return false, tostring(detail or "redirect close failed") end
+
+    job.fileHandle = nil
+    job.closeError = nil
+    return true
+end
+
+local function rememberCompletedJob(job)
+    completedJobs[#completedJobs + 1] = job
+    while #completedJobs > MAX_COMPLETED_JOBS do
+        table.remove(completedJobs, 1)
+    end
+end
+
+local function finishBackgroundJob(index, job)
+    if job.remaining > 0 then return false end
+    local closeOK, closeErr = closeBackgroundJobResources(job)
+    if not closeOK then
+        closeErr = tostring(closeErr or "redirect close failed")
+        if job.closeError ~= closeErr then
+            if sys.log and sys.log.warn then
+                sys.log.warn("SHELL", "Background redirect cleanup deferred: " .. closeErr)
+            end
+            job.closeError = closeErr
+        end
+        job.state = "cleanup"
+        return false
+    end
+
+    job.state = "done"
+    job.completedAt = sys.time.uptime()
+    job.ioRouters = nil
+    table.remove(bgJobs, index)
+    rememberCompletedJob(job)
+    return true
+end
+
+local function registerBackgroundJob(pids, fileHandle, commandLine, ioRouters)
+    local pidSet = {}
+    local pidList = {}
+    for _, pid in ipairs(pids or {}) do
+        if type(pid) == "number" and not pidSet[pid] then
+            pidSet[pid] = true
+            pidList[#pidList + 1] = pid
+        end
+    end
+    if #pidList == 0 then
+        if fileHandle then pcall(fileHandle.close) end
+        return nil, "background command created no child processes"
+    end
+
+    local job = {
+        id = nextJobId,
+        pids = pidSet,
+        pidList = pidList,
+        remaining = #pidList,
+        fileHandle = fileHandle,
+        ioRouters = ioRouters or {},
+        probeErrors = {},
+        command = tostring(commandLine or "(background command)"),
+        startedAt = sys.time.uptime(),
+        state = "running",
+    }
+    nextJobId = nextJobId + 1
+    bgJobs[#bgJobs + 1] = job
+    return job
+end
 
 local function handleProcExit(info)
     if not info or not info.pid then return end
@@ -19,12 +161,45 @@ local function handleProcExit(info)
         local job = bgJobs[i]
         if job.pids[info.pid] then
             job.pids[info.pid] = nil
-            job.remaining = job.remaining - 1
-            if job.remaining <= 0 then
-                if job.fileHandle then pcall(job.fileHandle.close) end
-                table.remove(bgJobs, i)
+            job.remaining = math.max(0, job.remaining - 1)
+            if info.pid == job.pidList[#job.pidList] then
+                job.exitCode = info.code
+            end
+            finishBackgroundJob(i, job)
+        end
+    end
+end
+
+local function reconcileBgExits()
+    local deadPids = {}
+    for _, job in ipairs(bgJobs) do
+        for pid in pairs(job.pids) do
+            local probeOK, alive = pcall(sys.proc.isAlive, pid)
+            if probeOK and alive == false then
+                deadPids[#deadPids + 1] = pid
+            elseif not probeOK then
+                local probeErr = tostring(alive)
+                if job.probeErrors[pid] ~= probeErr then
+                    if sys.log and sys.log.warn then
+                        sys.log.warn("SHELL", "Cannot inspect background PID "
+                            .. tostring(pid) .. ": " .. probeErr)
+                    end
+                    job.probeErrors[pid] = probeErr
+                end
+            else
+                job.probeErrors[pid] = nil
             end
         end
+    end
+
+    for _, pid in ipairs(deadPids) do
+        local waitCallOK, _, exitCode = pcall(sys.proc.wait, pid, 0)
+        handleProcExit({ pid = pid, code = waitCallOK and exitCode or nil })
+    end
+
+    for i = #bgJobs, 1, -1 do
+        local job = bgJobs[i]
+        if job.remaining <= 0 then finishBackgroundJob(i, job) end
     end
 end
 
@@ -34,12 +209,11 @@ local function drainBgExits()
         if not m then break end
         handleProcExit(m.payload)
     end
+    reconcileBgExits()
 end
 
-local function onShellIpc(msg)
-    if msg and msg.topic == "proc.exit" then
-        handleProcExit(msg.payload)
-    end
+local function backgroundJobPollInterval()
+    return #bgJobs > 0 and 1 or nil
 end
 
 local function attachTTY()
@@ -71,7 +245,13 @@ local function drainStaleTtyReady()
     if refreshed then attachTTY() end
 end
 
--- Asteapta procesele foreground si reataseaza automat daca serviciul TTY reporneste
+local function onShellIpc(msg)
+    if msg and msg.topic == "proc.exit" then
+        handleProcExit(msg.payload)
+    end
+    reconcileBgExits()
+end
+
 local function waitForeground(pids)
     local pending = {}
     local results = {}
@@ -108,6 +288,7 @@ local function waitForeground(pids)
         if msg then
             if msg.topic == "proc.exit" and type(msg.payload) == "table" then
                 handleProcExit(msg.payload)
+                reconcileBgExits()
                 local pid = msg.payload.pid
                 if pid and pending[pid] then
                     pending[pid] = nil
@@ -118,7 +299,7 @@ local function waitForeground(pids)
                 reattachAliveFg()
             end
         elseif err == "timeout" then
-            -- Verificare defensiva in cazul in care un proc.exit a fost consumat anterior
+            reconcileBgExits()
             for pid in pairs(pending) do
                 if not sys.proc.isAlive(pid) then
                     pending[pid] = nil
@@ -135,9 +316,6 @@ end
 
 waitForTTY()
 
--- =========================================================================
--- Tokenizer cu suport pentru |, >, >>, &, ghilimele imbricate & validare
--- =========================================================================
 local function tokenize(line)
     local tokens = {}
     local i, len = 1, #line
@@ -225,260 +403,409 @@ local function parsePipeline(line)
     end
 
     if #stages[#stages].args == 0 then return nil, "Incomplete pipeline" end
-    return { stages = stages, redirect = redirect, background = background }
+    return { stages = stages, redirect = redirect, background = background, source = line }
 end
 
--- =========================================================================
--- Comenzi Built-in (toate scriu prin ctx.stdout / ctx.stderr pt pipe-uri!)
--- =========================================================================
+local builtinLibrary = sys.lib.require("shell_builtins")
+local procReadCapabilities = sys.lib.require("proc_read_caps")
 local builtins = {}
-
-builtins.help = function(args, ctx)
-    ctx.out("Comenzi " .. tostring(sys.version) .. " (suporta |, >, >>, &, Tab):", "9")
-    ctx.out("  FS   : ls, cd, pwd, cat, edit, mkdir, rm, write, mount")
-    ctx.out("  PROC : ps, kill [-9|-TERM|-STOP|-CONT] <pid>, top, sysmon")
-    ctx.out("  KERN : dmesg, uname, uptime, stats, locks, libs")
-    ctx.out("  SVC  : svc [list|start|stop|restart <name>], mod")
-    ctx.out("  HW   : hw [list|inspect <dev>], keytest")
-    ctx.out("  PIPE : grep [-i|-v] <pat>  ex: hw | grep modem")
-    ctx.out("  SYS  : sudo <bin>, clear, crash, reboot, shutdown")
-    ctx.out("  TEST : sudo nyx-debug (diagnostics, TTY4 only)")
+for name, handler in pairs(builtinLibrary.commands) do
+    builtins[name] = handler
 end
 
-builtins.clear  = function() if tty then tty.clear(id) end end
-builtins.uname  = function(_, ctx) ctx.out(sys.version, "9") end
-builtins.uptime = function(_, ctx) ctx.out(string.format("up %.2f s", sys.time.uptime())) end
-builtins.pwd    = function(_, ctx) ctx.out(sys.proc.getCwd()) end
+local shellNativeCommands = builtinLibrary.shellNativeCommands or {}
+local nativeCommands = {}
 
-builtins.cd = function(args, ctx)
-    local ok, res = sys.proc.setCwd(args[2] or "/")
-    if not ok then ctx.err(res) end
-end
-
-builtins.ls = function(args, ctx)
-    local target = args[2] or "."
-    local items, lerr = sys.fs.list(target)
-    if not items then return ctx.err(lerr or "Cannot list") end
-    local base = sys.fs.resolve(target)
-    for _, name in ipairs(items) do
-        local full = (base == "/") and ("/" .. name) or (base .. "/" .. name)
-        if sys.fs.isDir(full) then ctx.out(name .. "/", "3") else ctx.out(name, "0") end
+local function parseJobId(value)
+    if type(value) ~= "string" then return nil end
+    local digits = value:match("^%%(%d+)$") or value:match("^(%d+)$")
+    local number = digits and tonumber(digits) or nil
+    if not number or number < 1 or number % 1 ~= 0 or number == math.huge then
+        return nil
     end
+    return number
 end
 
-builtins.cat = function(args, ctx)
-    if not args[2] then
-        if ctx.stdin then
-            while true do
-                local l = ctx.stdin.readLine()
-                if not l then break end
-                local okW, werr = ctx.stdout.writeLine(l, "0")
-                if not okW then
-                    if werr ~= "Broken pipe" then ctx.err(werr or "Write error") end
-                    return
-                end
-            end
-            return
-        end
-        return ctx.err("Usage: cat <path>")
+local function findJob(jobId, includeCompleted)
+    for _, job in ipairs(bgJobs) do
+        if job.id == jobId then return job, "active" end
     end
-    local h, oerr = sys.fs.open(args[2], "r")
-    if not h then return ctx.err(oerr or "Cannot open") end
-    local content = h.readAll() or ""
-    h.close()
-    local okW, werr = ctx.stdout.write(content, "0")
-    if not okW then
-        if werr ~= "Broken pipe" then ctx.err(werr or "Write error") end
-        return
-    end
-    if ctx.stdout.isTTY and #content > 0 and content:sub(-1) ~= "\n" then
-        ctx.out("")
-    end
-end
-
-builtins.mkdir = function(args, ctx)
-    if not args[2] then return ctx.err("Usage: mkdir <dir>") end
-    local ok, merr = sys.fs.makeDir(args[2])
-    if not ok then ctx.err(merr or "Failed") end
-end
-
-builtins.rm = function(args, ctx)
-    if not args[2] then return ctx.err("Usage: rm <path>") end
-    local ok, derr = sys.fs.delete(args[2])
-    if not ok then ctx.err(derr or "Failed") end
-end
-
-builtins.write = function(args, ctx)
-    if not args[2] then return ctx.err("Usage: write <path> <text>") end
-    local h, oerr = sys.fs.open(args[2], "w")
-    if not h then return ctx.err(oerr or "Cannot write") end
-    local ok, werr = pcall(function()
-        h.write(table.concat(args, " ", 3) .. "\n")
-    end)
-    local okClose, cerr = pcall(h.close)
-    if not ok then
-        ctx.err(tostring(werr))
-    elseif not okClose then
-        ctx.err(tostring(cerr))
-    end
-end
-
-builtins.mount = function(_, ctx)
-    for _, m in ipairs(sys.fs.mounts()) do
-        ctx.out(string.format("%-10s on %s", m.fstype, m.path))
-    end
-end
-
-builtins.ps = function(_, ctx)
-    ctx.out("PID PRI  STATE    CPUms NAME", "9")
-    for _, p in ipairs(sys.proc.list()) do
-        ctx.out(string.format("%-3d %-4s %-8s %-5d %s",
-            p.pid, p.prioName, p.state, p.cpuMs, p.name))
-    end
-end
-
-builtins.kill = function(args, ctx)
-    local sig = sys.signals.SIGTERM
-    local pidArg = args[2]
-    if args[2] and args[2]:sub(1, 1) == "-" then
-        local flag = args[2]:sub(2):upper()
-        local map = {
-            ["9"] = sys.signals.SIGKILL, KILL = sys.signals.SIGKILL, SIGKILL = sys.signals.SIGKILL,
-            ["2"] = sys.signals.SIGINT,  INT  = sys.signals.SIGINT,  SIGINT  = sys.signals.SIGINT,
-            ["15"] = sys.signals.SIGTERM, TERM = sys.signals.SIGTERM, SIGTERM = sys.signals.SIGTERM,
-            ["18"] = sys.signals.SIGCONT, CONT = sys.signals.SIGCONT, SIGCONT = sys.signals.SIGCONT,
-            ["19"] = sys.signals.SIGSTOP, STOP = sys.signals.SIGSTOP, SIGSTOP = sys.signals.SIGSTOP,
-        }
-        sig = map[flag]
-        if not sig then return ctx.err("Unknown signal: " .. args[2]) end
-        pidArg = args[3]
-    end
-    local pid = tonumber(pidArg)
-    if not pid then return ctx.err("Usage: kill [-9|-TERM|-STOP|-CONT] <pid>") end
-    local ok, kerr = sys.proc.signal(pid, sig)
-    if not ok then ctx.err(kerr) else ctx.out("Signal " .. sig .. " -> PID " .. pid, "4") end
-end
-
-builtins.dmesg = function(args, ctx)
-    local logs = sys.log.read()
-    local n = tonumber(args[2]) or 15
-    local start = math.max(1, #logs - n + 1)
-    for i = start, #logs do ctx.out(logs[i], "8") end
-end
-
-builtins.stats = function(_, ctx)
-    local h = sys.fs.open("/proc/stats", "r")
-    if not h then return ctx.err("Cannot read /proc/stats") end
-    local txt = h.readAll()
-    h.close()
-    ctx.stdout.write(txt, "0")
-end
-
-builtins.locks = function(_, ctx)
-    local list = sys.lock.list()
-    if #list == 0 then return ctx.out("(niciun lock activ)", "8") end
-    ctx.out("LOCK            OWNER WAITING", "9")
-    for _, lk in ipairs(list) do
-        ctx.out(string.format("%-15s %-5s %d", lk.name, tostring(lk.owner or "-"), lk.waiting))
-    end
-end
-
-builtins.libs = function(_, ctx)
-    local list = sys.lib.list()
-    if #list == 0 then return ctx.out("(nicio librarie /lib incarcata inca)", "8") end
-    ctx.out("Librarii partajate in cache:", "9")
-    for _, name in ipairs(list) do ctx.out("  " .. name) end
-end
-
-builtins.mod = function(_, ctx)
-    ctx.out("Servicii inregistrate in kernel:", "9")
-    for _, r in ipairs(sys.registry.list()) do
-        ctx.out(string.format("  %-14s (owner PID %d)", r.name, r.owner))
-    end
-end
-
-builtins.svc = function(args, ctx)
-    local sub = args[2] or "list"
-    if sub == "list" then
-        local ok, res = sys.ipc.call("supervisor", "list")
-        if not ok then return ctx.err(res or "Supervisor unavailable") end
-        ctx.out("SERVICE      STATUS     HEALTH    PID  R UP    NEXT", "9")
-        for _, s in ipairs(res) do
-            ctx.out(string.format("%-12.12s %-10.10s %-9.9s %-4s %d %.1fs %s",
-                s.name, s.status, s.health or "?", tostring(s.pid or "-"),
-                s.restarts or 0, s.uptime or 0,
-                s.nextRestartIn and string.format("%.1fs", s.nextRestartIn) or "-"))
-        end
-    elseif sub == "start" or sub == "stop" or sub == "restart" then
-        if not args[3] then return ctx.err("Usage: svc " .. sub .. " <name>") end
-        local ok, res = sys.ipc.call("supervisor", sub, args[3])
-        if not ok then ctx.err(res or "Failed") else ctx.out("svc " .. sub .. " " .. args[3] .. ": OK", "5") end
-    else
-        ctx.err("Unknown subcommand: " .. sub)
-    end
-end
-
-builtins.hw = function(args, ctx)
-    local sub = args[2] or "list"
-    if sub == "list" then
-        local prof = sys.hal.profile()
-        ctx.out(string.format("ID:%d Color:%s Turtle:%s Emu:%s",
-            prof.id, tostring(prof.isColor), tostring(prof.isTurtle), tostring(prof.isEmulator)), "9")
-        local devs = sys.hal.list()
-        if #devs == 0 then
-            ctx.out("  (niciun periferic detectat)")
-        else
-            for _, d in ipairs(devs) do
-                local own = d.owner and (" PID:" .. d.owner) or ""
-                ctx.out(string.format("  %-12s %-12s [%s]%s", d.name, d.type, d.category, own))
-            end
-        end
-    elseif sub == "inspect" and args[3] then
-        local d = sys.hal.inspect(args[3])
-        if not d then return ctx.err("Device not found: " .. args[3]) end
-        ctx.out(d.name .. " (" .. d.type .. " / " .. d.category .. "):", "9")
-        ctx.out("  " .. table.concat(d.methods, ", "), "8")
-    else
-        ctx.err("Usage: hw [list | inspect <name>]")
-    end
-end
-
-builtins.keytest = function(_, ctx)
-    ctx.out("Apasa taste pt coduri (q sau Ctrl+C pt iesire)...", "9")
-    while true do
-        local msg = sys.ipc.recv()
-        if msg and msg.topic == "proc.signal" then return end
-        if msg and msg.topic == "tty.ready" then
-            attachTTY()
-        elseif msg and msg.topic == "proc.exit" then
-            handleProcExit(msg.payload)
-        elseif msg and msg.topic == "tty.input" then
-            local p = msg.payload
-            ctx.out(string.format("  ev=%-11s p1=%s", tostring(p.ev), tostring(p.p1)), "8")
-            if p.ev == "char" and p.p1 == "q" then return end
+    if includeCompleted then
+        for _, job in ipairs(completedJobs) do
+            if job.id == jobId then return job, "completed" end
         end
     end
-end
-
-builtins.crash = function()
-    error("Simulated shell crash (PID 1 will respawn this shell!)")
-end
-
-builtins.reboot   = function() sys.power.reboot() end
-builtins.shutdown = function() sys.power.shutdown() end
-
--- =========================================================================
--- Motor de Executie Pipeline + Redirectionare + Process Groups + sudo
--- =========================================================================
-local function resolveExecutable(cmd)
-    if type(cmd) ~= "string" or #cmd == 0 then return nil end
-    if not cmd:find("[/\\]") and not cmd:find("%.%.") then
-        local binPath = "/bin/" .. cmd .. ".lua"
-        if sys.fs.exists(binPath) and not sys.fs.isDir(binPath) then return binPath end
-    end
-    if sys.fs.exists(cmd) and not sys.fs.isDir(cmd) then return cmd end
     return nil
 end
+
+local function removeCompletedJob(target)
+    for i = #completedJobs, 1, -1 do
+        if completedJobs[i] == target then
+            table.remove(completedJobs, i)
+            return true
+        end
+    end
+    return false
+end
+
+local function completedJobMessage(job)
+    local elapsed = math.max(0, (job.completedAt or sys.time.uptime()) - (job.startedAt or sys.time.uptime()))
+    if type(job.exitCode) == "number" then
+        local status = job.exitCode == 0 and "Done" or "Exit"
+        return string.format("[%d] %s (code %d, %.2fs): %s",
+            job.id, status, job.exitCode, elapsed, job.command)
+    end
+    return string.format("[%d] Done (status unavailable, %.2fs): %s",
+        job.id, elapsed, job.command)
+end
+
+local function activeJobPids(job)
+    local alive = {}
+    for _, pid in ipairs(job.pidList) do
+        if job.pids[pid] and sys.proc.isAlive(pid) then
+            alive[#alive + 1] = pid
+        end
+    end
+    return alive
+end
+
+local function latestActiveJob()
+    for i = #bgJobs, 1, -1 do
+        local job = bgJobs[i]
+        if #activeJobPids(job) > 0 then return job end
+    end
+    return nil
+end
+
+local function currentJobStates()
+    local states = {}
+    local ok, processes = pcall(sys.proc.list)
+    if ok and type(processes) == "table" then
+        for _, process in ipairs(processes) do
+            if type(process) == "table" and type(process.pid) == "number" then
+                states[process.pid] = process.state
+            end
+        end
+    end
+    return states
+end
+
+local function describeJobState(job, states)
+    local liveCount, stoppedCount, unknownCount = 0, 0, 0
+    for pid in pairs(job.pids) do
+        if sys.proc.isAlive(pid) then
+            liveCount = liveCount + 1
+            if states[pid] == "stopped" then
+                stoppedCount = stoppedCount + 1
+            elseif states[pid] == nil then
+                unknownCount = unknownCount + 1
+            end
+        end
+    end
+    if liveCount == 0 then return job.state == "cleanup" and "CLEANUP" or "EXITING" end
+    if stoppedCount == liveCount then return "STOPPED" end
+    if stoppedCount > 0 then return "MIXED" end
+    if unknownCount > 0 then return "UNKNOWN" end
+    return "RUNNING"
+end
+
+nativeCommands.keytest = function(_, args, ctx)
+    if #args > 1 then return ctx.err("Usage: keytest") end
+    ctx.out("Apasa taste pt coduri (q sau Ctrl+C pt iesire)...", "9")
+    while true do
+        local msg = sys.ipc.recv(backgroundJobPollInterval())
+        if not msg then
+            reconcileBgExits()
+        elseif msg.topic == "proc.signal" then
+            return
+        elseif msg.topic == "tty.ready" then
+            attachTTY()
+        elseif msg.topic == "proc.exit" then
+            handleProcExit(msg.payload)
+            reconcileBgExits()
+        elseif msg.topic == "tty.input" then
+            local payload = msg.payload
+            ctx.out(string.format("  ev=%-11s p1=%s", tostring(payload.ev), tostring(payload.p1)), "8")
+            if payload.ev == "char" and payload.p1 == "q" then return end
+        end
+    end
+end
+
+nativeCommands.history = function(_, args, ctx)
+    if args[2] == "-c" then
+        if #args > 2 then return ctx.err("Usage: history [limit|-c]") end
+        for i = #history, 1, -1 do history[i] = nil end
+        ctx.out("history: cleared")
+        return
+    end
+    if #args > 2 then return ctx.err("Usage: history [limit|-c]") end
+    local limit = #history
+    if args[2] then
+        limit = tonumber(args[2])
+        if not limit or limit ~= limit or limit == math.huge or limit < 0 or limit % 1 ~= 0 then
+            return ctx.err("history: limit must be a non-negative integer")
+        end
+    end
+    local first = math.max(1, #history - limit + 1)
+    for i = first, #history do
+        ctx.out(string.format("%4d  %s", i, history[i]))
+    end
+end
+
+nativeCommands.jobs = function(_, args, ctx)
+    if args[2] then return ctx.err("Usage: jobs") end
+    drainBgExits()
+    local states = currentJobStates()
+    local shown = 0
+    for _, job in ipairs(bgJobs) do
+        shown = shown + 1
+        local elapsed = math.max(0, sys.time.uptime() - (job.startedAt or sys.time.uptime()))
+        ctx.out(string.format("[%d] %-8s %6.2fs PID %-16s %s",
+            job.id, describeJobState(job, states), elapsed, table.concat(job.pidList, ","), job.command))
+    end
+    for _, job in ipairs(completedJobs) do
+        shown = shown + 1
+        ctx.out(completedJobMessage(job))
+    end
+    if shown == 0 then ctx.out("(no jobs)", "8") end
+end
+
+nativeCommands.bg = function(_, args, ctx)
+    if #args > 2 then return ctx.err("Usage: bg [%job]") end
+    local jobId = nil
+    if args[2] then
+        jobId = parseJobId(args[2])
+        if not jobId then return ctx.err("bg: invalid job id") end
+    end
+
+    drainBgExits()
+    local job = jobId and findJob(jobId, false) or latestActiveJob()
+    if not job then return ctx.err("bg: no such active job") end
+    local pids = activeJobPids(job)
+    if #pids == 0 then
+        drainBgExits()
+        return ctx.err("bg: job has already completed")
+    end
+
+    setJobOutputMode(job, false)
+    local resumed = 0
+    for _, pid in ipairs(pids) do
+        local callOK, sent, signalErr = pcall(sys.proc.signal, pid, sys.signals.SIGCONT)
+        if callOK and sent then
+            resumed = resumed + 1
+        elseif sys.proc.isAlive(pid) then
+            return ctx.err("bg: cannot resume PID " .. tostring(pid) .. ": "
+                .. tostring(callOK and signalErr or sent))
+        end
+    end
+    drainBgExits()
+    if resumed == 0 then return ctx.err("bg: no live processes to resume") end
+    ctx.out(string.format("[%d] Running %s", job.id, job.command), "5")
+end
+
+nativeCommands.fg = function(_, args, ctx)
+    if #args > 2 then return ctx.err("Usage: fg [%job]") end
+    local jobId = nil
+    if args[2] then
+        jobId = parseJobId(args[2])
+        if not jobId then return ctx.err("fg: invalid job id") end
+    end
+
+    drainBgExits()
+    local job = jobId and findJob(jobId, false) or latestActiveJob()
+    if not job then return ctx.err("fg: no such active job") end
+    local pids = activeJobPids(job)
+    if #pids == 0 then
+        drainBgExits()
+        return ctx.err("fg: job has already completed")
+    end
+
+    waitForTTY()
+    local currentTTY = sys.registry.get("tty")
+    if not currentTTY then return ctx.err("fg: TTY service unavailable") end
+
+    local attachOK, attached, attachErr = pcall(
+        currentTTY.attach, id, pids[#pids], pids)
+    if not attachOK or attached ~= true then
+        drainBgExits()
+        pids = activeJobPids(job)
+        if #pids == 0 then
+            return ctx.err("fg: job has already completed")
+        end
+        currentTTY = sys.registry.get("tty")
+        if not currentTTY then return ctx.err("fg: TTY service unavailable") end
+        attachOK, attached, attachErr = pcall(
+            currentTTY.attach, id, pids[#pids], pids)
+        if not attachOK or attached ~= true then
+            attachTTY()
+            return ctx.err("fg: cannot acquire foreground TTY: "
+                .. tostring(attachOK and attachErr or attached))
+        end
+    end
+    tty = currentTTY
+    setJobOutputMode(job, true)
+    ctx.out("[" .. tostring(job.id) .. "] " .. job.command, "9")
+
+    for _, pid in ipairs(pids) do
+        local callOK, sent, signalErr = pcall(sys.proc.signal, pid, sys.signals.SIGCONT)
+        if (not callOK or not sent) and sys.proc.isAlive(pid) then
+            setJobOutputMode(job, false)
+            attachTTY()
+            return ctx.err("fg: cannot resume PID " .. tostring(pid) .. ": "
+                .. tostring(callOK and signalErr or sent))
+        end
+    end
+
+    waitForeground(pids)
+    drainBgExits()
+    setJobOutputMode(job, false)
+    if tty and tty.leaveAltScreen then pcall(tty.leaveAltScreen, id) end
+    attachTTY()
+end
+
+local function waitForBackgroundJob(job)
+    while true do
+        local stillActive = false
+        for _, active in ipairs(bgJobs) do
+            if active == job then stillActive = true; break end
+        end
+        if not stillActive then return true end
+        if job.remaining <= 0 then
+            reconcileBgExits()
+            for _, active in ipairs(bgJobs) do
+                if active == job then
+                    return false, "resource cleanup is pending: " .. tostring(job.closeError or "close failed")
+                end
+            end
+            return true
+        end
+
+        local msg = sys.ipc.recv(1.0)
+        if msg then
+            if msg.topic == "proc.exit" then
+                handleProcExit(msg.payload)
+                reconcileBgExits()
+            elseif msg.topic == "tty.ready" then
+                attachTTY()
+            elseif msg.topic == "proc.signal" and msg.payload
+                and msg.payload.signal == sys.signals.SIGINT then
+                return false, "interrupted; background job continues"
+            end
+        else
+            reconcileBgExits()
+        end
+    end
+end
+
+nativeCommands.wait = function(_, args, ctx)
+    if #args > 2 then return ctx.err("Usage: wait [%job]") end
+    local targets = {}
+    if args[2] then
+        local jobId = parseJobId(args[2])
+        if not jobId then return ctx.err("wait: invalid job id") end
+        local job, state = findJob(jobId, true)
+        if not job then return ctx.err("wait: no such job") end
+        if state == "completed" then
+            ctx.out(completedJobMessage(job))
+            removeCompletedJob(job)
+            return
+        end
+        targets[1] = job
+    else
+        for _, job in ipairs(bgJobs) do targets[#targets + 1] = job end
+        for _, job in ipairs(completedJobs) do targets[#targets + 1] = job end
+    end
+
+    for _, job in ipairs(targets) do
+        local ok, waitErr = waitForBackgroundJob(job)
+        if not ok then return ctx.err("wait: " .. tostring(waitErr)) end
+        ctx.out(completedJobMessage(job))
+        removeCompletedJob(job)
+    end
+end
+
+local function resolveExecutable(cmd)
+    if type(cmd) ~= "string" or #cmd == 0 then return nil end
+    local resolver = builtinLibrary.lookupCommand
+    if type(resolver) ~= "function" then return nil end
+    local callOK, kind, detail = pcall(resolver, sys, cmd)
+    if not callOK then return nil end
+    if kind == "binary" or kind == "path" then return detail end
+    return nil
+end
+
+local function builtinStageCapabilities(name, args)
+    local requested = builtinLibrary.capabilities[name]
+    local granted = {}
+    if type(requested) ~= "table" then return granted end
+
+    local targetPaths = {}
+    if args then
+        if name == "rm" then
+            local parseOptions = true
+            for i = 2, #args do
+                local value = args[i]
+                if parseOptions and value == "--" then
+                    parseOptions = false
+                elseif parseOptions and (value == "-r" or value == "-R" or value == "--recursive") then
+                elseif parseOptions and value:sub(1, 1) == "-" then
+                else
+                    targetPaths[#targetPaths + 1] = value
+                end
+            end
+        elseif type(args[2]) == "string" then
+            targetPaths[1] = args[2]
+        end
+    end
+
+    local protectedWrite = false
+    if name == "mkdir" or name == "rm" or name == "write" then
+        for _, targetPath in ipairs(targetPaths) do
+            local resolveOK, resolved = pcall(sys.fs.resolve, targetPath)
+            if resolveOK and type(resolved) == "string" then
+                local protectedOK, isProtected = pcall(sys.fs.isProtected, resolved)
+                if protectedOK and isProtected == true then
+                    protectedWrite = true
+                    break
+                end
+            end
+        end
+    end
+
+    local resolvedPath = nil
+    if name == "cat" and type(args) == "table" and type(args[2]) == "string" then
+        local resolveOK, resolved = pcall(sys.fs.resolve, args[2])
+        if resolveOK and type(resolved) == "string" then
+            resolvedPath = resolved
+        end
+    end
+    local procReadCapability = resolvedPath and procReadCapabilities[resolvedPath] or nil
+
+    for capability, enabled in pairs(requested) do
+        local needed = enabled
+        if name == "cat" then
+            needed = procReadCapability == capability
+        elseif capability == "fs_sys" then
+            needed = protectedWrite
+        elseif name == "svc" and capability == "signal" then
+            local operation = args and args[2] or "list"
+            needed = operation == "start" or operation == "stop" or operation == "restart"
+        end
+
+        if needed and sys.proc.hasCap(me.pid, capability) == true then
+            granted[capability] = true
+        end
+    end
+    return granted
+end
+
+local foregroundOnlyExecutables = {
+    ["edit.lua"] = true,
+    ["top.lua"] = true,
+    ["sysmon.lua"] = true,
+    ["man.lua"] = true,
+    ["nyx-debug.lua"] = true,
+}
 
 local function prepareStages(plan)
     local prepared = {}
@@ -489,7 +816,7 @@ local function prepareStages(plan)
         if cmd == "sudo" then
             local subCmd = args[2]
             if not subCmd then
-                return nil, "Usage: sudo <bin_cmd> [args...]  ex: sudo edit /etc/modules.lua"
+                return nil, "Usage: sudo <bin_cmd> [args...]  ex: sudo edit /etc/modules.json"
             end
             if subCmd:find("[/\\]") or subCmd:find("%.%.") then
                 return nil, "sudo: only commands from /bin/ are allowed"
@@ -500,6 +827,10 @@ local function prepareStages(plan)
             local binPath = "/bin/" .. subCmd .. ".lua"
             if not (sys.fs.exists(binPath) and not sys.fs.isDir(binPath)) then
                 return nil, "sudo: command not found in /bin/: " .. tostring(subCmd)
+            end
+            if (#plan.stages > 1 or plan.background)
+                and foregroundOnlyExecutables[subCmd .. ".lua"] then
+                return nil, "sudo " .. subCmd .. ": interactive applications require the foreground terminal"
             end
             local sudoCaps = {
                 fs_sys = true,
@@ -512,8 +843,7 @@ local function prepareStages(plan)
                 sudoCaps.monitor_read = true
             end
 
-            -- The unified diagnostics application owns orchestration. It receives
-            -- signal so it can delegate it only to the service tests that need it.
+
             if subCmd == "nyx-debug" then
                 sudoCaps.signal = true
                 sudoCaps.proc_inspect = true
@@ -528,19 +858,44 @@ local function prepareStages(plan)
                 args = { table.unpack(args, 3) },
                 caps = sudoCaps,
             }
+        elseif shellNativeCommands[cmd] then
+            local handler = nativeCommands[cmd]
+            if type(handler) ~= "function" then
+                return nil, "Shell-native command is not registered: " .. tostring(cmd)
+            end
+            if #plan.stages > 1 or plan.background then
+                return nil, cmd .. ": shell-session commands require a standalone foreground prompt"
+            end
+            prepared[i] = {
+                kind = "native",
+                name = cmd,
+                fn = handler,
+                args = args,
+                caps = {},
+            }
         elseif builtins[cmd] then
+            if cmd == "clear" and (#plan.stages > 1 or plan.background) then
+                return nil, "clear: terminal control requires a standalone foreground command"
+            end
+            if cmd == "crash" and plan.background then
+                return nil, "crash: this shell lifecycle test cannot run in the background"
+            end
             prepared[i] = {
                 kind = "builtin",
                 name = cmd,
                 fn = builtins[cmd],
                 args = args,
+                caps = builtinStageCapabilities(cmd, args),
             }
         else
             local binPath = resolveExecutable(cmd)
             if not binPath then
                 return nil, "Command not found: " .. tostring(cmd)
             end
-            -- Least privilege: executabilele din /bin/ pornesc fara capabilitati privilegiate
+            local executableFile = binPath:match("([^/]+)$") or binPath
+            if (#plan.stages > 1 or plan.background) and foregroundOnlyExecutables[executableFile] then
+                return nil, tostring(cmd) .. ": interactive applications require the foreground terminal"
+            end
             prepared[i] = {
                 kind = "external",
                 name = cmd,
@@ -558,35 +913,30 @@ local function executePipeline(plan)
     waitForTTY()
     if not tty then return end
 
-    local function makeTtyStream(defaultFg)
-        return {
-            isTTY = true,
-            write = function(s, col)
-                local cur = sys.registry.get("tty")
-                if cur then return cur.write(id, s, col or defaultFg or "0", "f") end
-                return false
-            end,
-            writeLine = function(s, col)
-                local cur = sys.registry.get("tty")
-                if cur then return cur.writeln(id, s, col or defaultFg or "0", "f") end
-                return false
-            end,
-            close = function() return true end,
-        }
-    end
-
     local ttyOut = makeTtyStream("0")
     local ttyErr = makeTtyStream("e")
 
-    -- 1. Validare upfront a tuturor stagiilor (fara a trunchia fisiere sau porni procese partial)
+    local finalOut = plan.background and backgroundSink or ttyOut
+    local jobRouters = nil
+    local processStderr = ttyErr
+    if plan.background then
+        jobRouters = {}
+        local stderrRouter = makeJobOutputRouter(ttyErr)
+        jobRouters.stderr = stderrRouter
+        processStderr = stderrRouter
+        if not plan.redirect then
+            local stdoutRouter = makeJobOutputRouter(ttyOut)
+            jobRouters.stdout = stdoutRouter
+            finalOut = stdoutRouter
+        end
+    end
+
     local prepared, prepErr = prepareStages(plan)
     if not prepared then
         ttyErr.writeLine("err: " .. tostring(prepErr))
         return
     end
 
-    -- 2. Cream toate pipe-urile inainte de a deschide redirectionari sau
-    -- de a porni procese. O lipsa de quota nu trebuie sa lase un pipeline partial.
     local n = #prepared
     local pipes = {}
 
@@ -691,8 +1041,7 @@ local function executePipeline(plan)
         end
     end
 
-    -- 3. Abia dupa rezervarea completa a pipe-urilor deschidem redirectionarea.
-    local finalOut = ttyOut
+
     local fileHandle = nil
     if plan.redirect then
         local openOk, h, oerr = pcall(sys.fs.open, plan.redirect.path, plan.redirect.mode)
@@ -730,20 +1079,33 @@ local function executePipeline(plan)
         }
     end
 
-    -- 4. Trecerea 1: pornim toate stagiile externe mai intai (activeaza backpressure >64KB pe builtin | extern)
     local spawnedPids = {}
     local spawnFailed = false
 
     for i = 1, n do
         local st = prepared[i]
-        if st.kind == "external" then
+        if st.kind == "external" or n > 1 or plan.background then
             local stageIn  = (i > 1) and pipes[i - 1].r or nil
             local stageOut = (i < n) and pipes[i].w or finalOut
-            local spawnOk, cpid, serr = pcall(sys.proc.spawn, st.name, st.path, {
+            local processName, processPath, processArgs
+            if st.kind == "external" then
+                processName = st.name
+                processPath = st.path
+                processArgs = st.args
+            else
+                processName = "builtin-" .. st.name
+                processPath = "/sys/modules/shell/builtin_runner.lua"
+                processArgs = { st.name, stageIn and "1" or "0" }
+                for argIndex = 2, #st.args do
+                    processArgs[#processArgs + 1] = st.args[argIndex]
+                end
+            end
+
+            local spawnOk, cpid, serr = pcall(sys.proc.spawn, processName, processPath, {
                 tty = id,
                 caps = st.caps,
-                io = { stdin = stageIn, stdout = stageOut, stderr = ttyErr },
-                args = st.args,
+                io = { stdin = stageIn, stdout = stageOut, stderr = processStderr },
+                args = processArgs,
             })
             if not spawnOk then
                 serr = cpid
@@ -756,8 +1118,6 @@ local function executePipeline(plan)
                 spawnFailed = true
                 closeAllShellPipes()
 
-                -- A partially-created pipeline is not a valid job. Kill every
-                -- child that was launched earlier and release its pipe refs.
                 local rollbackFailures = {}
                 local rollbackErrors = {}
                 for _, startedPid in ipairs(spawnedPids) do
@@ -797,15 +1157,14 @@ local function executePipeline(plan)
         end
     end
 
-    -- 5. Trecerea 2: rulam stagiile built-in (daca nu a esuat pornirea vreunui binar)
     if not spawnFailed then
         if #spawnedPids > 0 and not plan.background and tty then
             tty.attach(id, spawnedPids[#spawnedPids], spawnedPids)
         end
         for i = 1, n do
             local st = prepared[i]
-            if st.kind == "builtin" then
-                if st.name == "crash" then
+            if (st.kind == "builtin" or st.kind == "native") and n == 1 and not plan.background then
+                if st.kind == "builtin" and st.name == "crash" then
                     closeAllShellPipes()
                     if fileHandle then pcall(fileHandle.close) end
                     builtins.crash()
@@ -816,11 +1175,13 @@ local function executePipeline(plan)
                     stdin = stageIn,
                     stdout = stageOut,
                     stderr = ttyErr,
+                    tty = tty,
+                    ttyId = id,
                     out = function(s, col) return stageOut.writeLine(s, col) end,
                     err = function(s) return ttyErr.writeLine("err: " .. tostring(s)) end,
                 }
                 local ok, rerr = xpcall(function()
-                    st.fn(st.args, ctx)
+                    st.fn(sys, st.args, ctx)
                 end, function(e) return tostring(e) end)
                 if not ok then ttyErr.writeLine("err: Runtime: " .. tostring(rerr)) end
                 if i > 1 then closeShellRead(i - 1) end
@@ -831,32 +1192,26 @@ local function executePipeline(plan)
 
     closeAllShellPipes()
 
-    -- 6. Finalizare foreground / background
     if plan.background then
         if #spawnedPids > 0 then
-            ttyOut.writeLine("[bg PID " .. table.concat(spawnedPids, ",") .. "]", "8")
-            if fileHandle then
-                local pidSet = {}
-                local aliveCount = 0
-                for _, pid in ipairs(spawnedPids) do
-                    if sys.proc.isAlive(pid) then
-                        pidSet[pid] = true
-                        aliveCount = aliveCount + 1
-                    end
-                end
-                if aliveCount > 0 then
-                    bgJobs[#bgJobs + 1] = {
-                        pids = pidSet,
-                        remaining = aliveCount,
-                        fileHandle = fileHandle,
-                    }
-                    fileHandle = nil
-                else
-                    pcall(fileHandle.close)
-                end
+
+            local job, jobErr = registerBackgroundJob(spawnedPids, fileHandle, plan.source, jobRouters)
+            fileHandle = nil 
+            if job then
+                ttyOut.writeLine("[" .. tostring(job.id) .. "] [bg PID "
+                    .. table.concat(spawnedPids, ",") .. "]", "8")
+            else
+                ttyErr.writeLine("err: cannot register background job: " .. tostring(jobErr))
+            end
+            if plan.redirect then
+                ttyOut.writeLine("[bg] stdout -> " .. tostring(plan.redirect.path)
+                    .. "; stderr suppressed until fg", "8")
+            else
+                ttyOut.writeLine("[bg] stdout/stderr suppressed until fg", "8")
             end
         elseif fileHandle then
             pcall(fileHandle.close)
+            fileHandle = nil
         end
     else
         if #spawnedPids > 0 then
@@ -876,9 +1231,6 @@ local function executePipeline(plan)
     end
 end
 
--- =========================================================================
--- Tab-Completion Contextual (Comenzi, /bin, svc, hw, Cai VFS)
--- =========================================================================
 local function listBinCommands()
     local cmds = {}
     local items = sys.fs.list("/bin")
@@ -932,7 +1284,6 @@ local function completeVfsPath(tok, dirsOnly, inQuote)
             end
         end
     end
-    -- Sortam sincron matches si disp
     if #matches > 1 then
         local idx = {}
         for i = 1, #matches do idx[i] = i end
@@ -952,7 +1303,6 @@ end
 local function shellCompleter(buf, pos)
     local before = buf:sub(1, pos)
 
-    -- Gasim ultimul segment al pipeline-ului (dupa ultimul '|' necotat)
     local segStart = 1
     local quote = nil
     for i = 1, #before do
@@ -969,11 +1319,9 @@ local function shellCompleter(buf, pos)
     end
 
     local seg = before:sub(segStart)
-    -- Determinam inceputul cuvantului curent din seg
     local wordStart = #seg + 1
     local inQuote = (quote ~= nil)
     if inQuote then
-        -- Cautam ghilimeaua de deschidere
         for i = #seg, 1, -1 do
             if seg:sub(i, i) == quote then
                 wordStart = i + 1
@@ -992,7 +1340,6 @@ local function shellCompleter(buf, pos)
     local curTok = seg:sub(wordStart)
     local prefixSeg = seg:sub(1, wordStart - 1)
 
-    -- Extragem cuvintele anterioare din segmentul curent
     local prevWords = {}
     local afterRedirect = false
     for w in prefixSeg:gmatch("%S+") do
@@ -1004,13 +1351,11 @@ local function shellCompleter(buf, pos)
         end
     end
 
-    -- 1. Dupa redirectionare > / >> -> cale VFS
     if afterRedirect then
         local m, d = completeVfsPath(curTok, false, inQuote)
         return replaceStart, m, d
     end
 
-    -- 2. Pozitie de comanda (primul cuvant din segment)
     if #prevWords == 0 then
         if curTok:find("[/\\]") or curTok:sub(1, 1) == "." then
             local m, d = completeVfsPath(curTok, false, inQuote)
@@ -1018,6 +1363,7 @@ local function shellCompleter(buf, pos)
         end
         local set = listBinCommands()
         for name in pairs(builtins) do set[name] = true end
+        for name in pairs(nativeCommands) do set[name] = true end
         set["sudo"] = true
         local list = {}
         for name in pairs(set) do list[#list + 1] = name end
@@ -1027,7 +1373,6 @@ local function shellCompleter(buf, pos)
 
     local cmd = prevWords[1]
 
-    -- 3. Primul argument dupa sudo -> doar comenzi din /bin/
     if cmd == "sudo" and #prevWords == 1 then
         local set = listBinCommands()
         local list = {}
@@ -1036,7 +1381,35 @@ local function shellCompleter(buf, pos)
         return replaceStart, m, d
     end
 
-    -- 4. Subcomenzi & servicii pentru svc
+    if cmd == "type" then
+        if curTok:find("[/\\]") or curTok:sub(1, 1) == "." then
+            local m, d = completeVfsPath(curTok, false, inQuote)
+            return replaceStart, m, d
+        end
+        local set = listBinCommands()
+        for name in pairs(builtins) do set[name] = true end
+        for name in pairs(nativeCommands) do set[name] = true end
+        set.sudo = true
+        local candidates = {}
+        for name in pairs(set) do candidates[#candidates + 1] = name end
+        local m, d = filterSortedPrefix(candidates, curTok, inQuote and "" or " ")
+        return replaceStart, m, d
+    end
+
+    if cmd == "fg" or cmd == "bg" or cmd == "wait" then
+        local candidates = {}
+        for _, job in ipairs(bgJobs) do
+            candidates[#candidates + 1] = "%" .. tostring(job.id)
+        end
+        if cmd == "wait" then
+            for _, job in ipairs(completedJobs) do
+                candidates[#candidates + 1] = "%" .. tostring(job.id)
+            end
+        end
+        local m, d = filterSortedPrefix(candidates, curTok, inQuote and "" or " ")
+        return replaceStart, m, d
+    end
+
     if cmd == "svc" then
         if #prevWords == 1 then
             local m, d = filterSortedPrefix({ "list", "start", "stop", "restart" }, curTok, " ")
@@ -1053,7 +1426,6 @@ local function shellCompleter(buf, pos)
         end
     end
 
-    -- 5. Subcomenzi & periferice pentru hw
     if cmd == "hw" then
         if #prevWords == 1 then
             local m, d = filterSortedPrefix({ "list", "inspect" }, curTok, " ")
@@ -1066,18 +1438,14 @@ local function shellCompleter(buf, pos)
         end
     end
 
-    -- 6. Implicit: completare cai VFS (pentru cd doar directoare)
     local dirsOnly = (cmd == "cd")
     local m, d = completeVfsPath(curTok, dirsOnly, inQuote)
     return replaceStart, m, d
 end
 
--- Banner de start
 local shellMode = hasFsSys and "ADMIN" or "USER"
-tty.writeln(id, tostring(sys.version) .. " TTY" .. id .. " [" .. shellMode .. "] | 'help' | Tab | F5-F8/Click", "5", "f")
+tty.writeln(id, tostring(sys.version) .. " TTY" .. id .. " [" .. shellMode .. "]", "5", "f")
 
-local history = {}
--- fs_sys grants system-file maintenance, not unrestricted kernel root.
 local promptPrefix = hasFsSys and "admin@nyxos:" or "user@nyxos:"
 local promptSuffix = hasFsSys and "# " or "$ "
 
@@ -1087,7 +1455,8 @@ while true do
     waitForTTY()
     if tty then
         tty.write(id, promptPrefix .. sys.proc.getCwd() .. promptSuffix, "9", "f")
-        local line, status = tty.readLine(id, sys, history, onShellIpc, shellCompleter)
+        local line, status = tty.readLine(
+            id, sys, history, onShellIpc, shellCompleter, backgroundJobPollInterval)
         if status == "reattach" then
             attachTTY()
             waitForTTY()

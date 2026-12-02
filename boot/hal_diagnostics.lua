@@ -1,7 +1,5 @@
 -- /boot/hal_diagnostics.lua | Read-only peripheral probe policy v0.5.0
--- Keeps active diagnostic probes inside the HAL boundary. Only explicitly
--- whitelisted, side-effect-free methods are called; arbitrary methods are
--- never invoked by the diagnostics subsystem.
+-- NYXOS-FILE id=hal_diagnostics kind=factory abi=2 build=nyxos-0.5.23
 
 return function(dependencies)
     if type(dependencies) ~= "table" then
@@ -57,8 +55,6 @@ return function(dependencies)
     end
 
     local function chooseProbe(device)
-        -- CC:Tweaked's standard peripheral types. These methods are read-only:
-        -- drive.isDiskPresent, modem.isWireless, and monitor.getSize.
         if hasType(device, "drive") or device.category == "storage" then
             return "isDiskPresent", "drive"
         elseif hasType(device, "modem") then

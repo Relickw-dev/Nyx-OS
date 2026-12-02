@@ -1,9 +1,37 @@
--- /sys/modules/tty/init.lua | Virtual TTY Multiplexer v0.2.8 (Hardened + Tab Completion)
+-- /sys/modules/tty/init.lua | Virtual TTY Multiplexer v0.2.9 (Owned Input Routing)
 local sys = ...
 local rawTerm = sys.hal.term()
 local myPid = sys.proc.self().pid
 local K = sys.keys
 local SIGINT = sys.signals.SIGINT
+
+local inputPolicyOK, TTYInputPolicy = pcall(sys.lib.require, "tty_input_policy")
+if not inputPolicyOK or type(TTYInputPolicy) ~= "table"
+    or TTYInputPolicy.apiVersion ~= 1
+    or type(TTYInputPolicy.resolveSwitchTarget) ~= "function"
+    or type(TTYInputPolicy.isInterruptChord) ~= "function"
+    or type(TTYInputPolicy.isTerminateChord) ~= "function"
+    or type(TTYInputPolicy.isReservedChord) ~= "function" then
+    error("TTY input policy is unavailable: " .. tostring(TTYInputPolicy))
+end
+
+local inputStateModuleOK, TTYInputState = pcall(sys.lib.require, "tty_input_state")
+if not inputStateModuleOK or type(TTYInputState) ~= "table"
+    or TTYInputState.apiVersion ~= 1 or type(TTYInputState.create) ~= "function" then
+    error("TTY input state module is unavailable: " .. tostring(TTYInputState))
+end
+local inputState, inputStateErr = TTYInputState.create(K)
+if not inputState then
+    error("TTY input state initialization failed: " .. tostring(inputStateErr))
+end
+for _, methodName in ipairs({
+    "beginEvent", "keyDown", "bindKeyRoute", "keyUp", "noteCharacterInput",
+    "notePaste", "getModifiers", "metadataForKey", "metadataForChar",
+}) do
+    if type(inputState[methodName]) ~= "function" then
+        error("TTY input state API is missing method '" .. methodName .. "'")
+    end
+end
 
 local NUM_TTYS = 4
 local HISTORY_MAX = 100
@@ -12,9 +40,6 @@ local W, H = rawTerm.getSize()
 local VIEW_H = math.max(1, H - 1)
 
 local activeId = 1
-local ctrlHeld = false
-local ctrlUsed = false
-local altHeld = false
 local ttys = {}
 local tabBounds = {}
 
@@ -58,8 +83,6 @@ local function createTTY(id)
         sessionPid = nil,
         fgPid = nil,
         fgGroup = {},
-        -- The session leader assigns this owner when attaching a foreground
-        -- command. That command may hand the foreground to one direct child.
         groupOwnerPid = nil,
         savedScreen = nil,
     }
@@ -146,7 +169,6 @@ local function scrollUpBuffer(tty)
     tty.cy = VIEW_H
 end
 
--- Batch rendering pe segmente de linie (evita splices caracter-cu-caracter)
 local function writeRaw(tty, str, fg, bg)
     fg = validHex(fg, tty.fg)
     bg = validHex(bg, tty.bg)
@@ -222,32 +244,21 @@ local function writeRaw(tty, str, fg, bg)
 end
 
 local function detectSwitchKey(p1)
-    if p1 == K.f5 then return 1 end
-    if p1 == K.f6 then return 2 end
-    if p1 == K.f7 then return 3 end
-    if p1 == K.f8 then return 4 end
-    -- Nu declansam switch pe AltGr (ctrlHeld + altHeld simultan)
-    if (ctrlHeld or altHeld) and not (ctrlHeld and altHeld) then
-        if p1 == K.one or p1 == K.numPad1 then return 1 end
-        if p1 == K.two or p1 == K.numPad2 then return 2 end
-        if p1 == K.three or p1 == K.numPad3 then return 3 end
-        if p1 == K.four or p1 == K.numPad4 then return 4 end
-    end
-    return nil
+    local modifiers = inputState:getModifiers()
+    return TTYInputPolicy.resolveSwitchTarget(
+        K, p1, modifiers.ctrl, modifiers.alt)
 end
 
 local function canControlTTY(tty)
     local caller = sys.proc.currentPid()
-    if caller == myPid then return true end
+    if caller == myPid then return true, false end
     if tty.sessionPid and sys.proc.isAlive(tty.sessionPid) then
-        return caller == tty.sessionPid
+        return caller == tty.sessionPid, false
     end
-    -- Daca nu exista un session leader activ, procesul asignat acestui TTY il preia
     if sys.proc.currentTty() == tty.id then
-        tty.sessionPid = caller
-        return true
+        return true, true
     end
-    return false
+    return false, false
 end
 
 local function canUseAltScreen(tty)
@@ -262,9 +273,6 @@ local function canAccessTTY(tty)
     local caller = sys.proc.currentPid()
     if caller == myPid then return true end
 
-    -- The foreground process group is allowed to share terminal output
-    -- (for example, all stages of a pipeline). Merely sharing tty.id is not
-    -- sufficient: background children must not be able to overwrite a prompt.
     if tty.fgPid and caller == tty.fgPid then return true end
     if type(tty.fgGroup) == "table" then
         for i = 1, #tty.fgGroup do
@@ -272,7 +280,6 @@ local function canAccessTTY(tty)
         end
     end
 
-    -- The session leader retains access for prompt/input management.
     if tty.sessionPid and sys.proc.isAlive(tty.sessionPid) and caller == tty.sessionPid then
         return true
     end
@@ -322,41 +329,55 @@ local function sendSigIntActive()
     end
 end
 
+local ttyPolicyOK, TTYPolicy = pcall(sys.lib.require, "tty_policy")
+if not ttyPolicyOK or type(TTYPolicy) ~= "table"
+    or type(TTYPolicy.normalizeForegroundGroup) ~= "function" then
+    error("TTY foreground policy is unavailable: " .. tostring(TTYPolicy))
+end
+
+local function isValidTTYId(id)
+    return type(id) == "number" and id == id
+        and id ~= math.huge and id ~= -math.huge
+        and id % 1 == 0 and id >= 1 and id <= 4
+end
+
 local ttyAPI
 ttyAPI = {
     attach = function(id, pid, groupPids)
+        if not isValidTTYId(id) then return false, "Invalid TTY id" end
         local tty = ttys[id]
         if not tty then return false, "Invalid TTY" end
         if type(pid) ~= "number" or pid % 1 ~= 0 or pid < 1 then
             return false, "Invalid foreground PID"
         end
-        if not canControlTTY(tty) then
+        local mayControl, adoptSession = canControlTTY(tty)
+        if not mayControl then
             return false, "Permission denied: not TTY session leader"
         end
-        tty.fgPid = pid
-        local grp = {}
-        if type(groupPids) == "table" and #groupPids > 0 then
-            for i = 1, #groupPids do
-                if type(groupPids[i]) == "number" and groupPids[i] % 1 == 0 then
-                    grp[#grp + 1] = groupPids[i]
-                end
-            end
-        else
-            grp[1] = pid
-        end
-        tty.fgGroup = grp
 
         local caller = sys.proc.currentPid()
+        local group, groupErr = TTYPolicy.normalizeForegroundGroup({
+            ttyId = id,
+            callerPid = caller,
+            foregroundPid = pid,
+            groupPids = groupPids,
+            currentTty = sys.proc.currentTty(),
+            isDirectChild = sys.proc.isDirectChild,
+            maxGroupSize = 64,
+        })
+        if not group then return false, groupErr end
+
+        if adoptSession then tty.sessionPid = caller end
+        tty.fgPid = pid
+        tty.fgGroup = group
         if caller == tty.sessionPid then
             tty.groupOwnerPid = pid
         end
         return true
     end,
 
-    -- Transfer foreground access to a direct child of the foreground owner.
-    -- Unlike attach(), this does not grant session ownership and cannot be
-    -- used by the child itself to seize the terminal.
     attachChild = function(id, pid)
+        if not isValidTTYId(id) then return false, "Invalid TTY id" end
         local tty = ttys[id]
         if not tty then return false, "Invalid TTY" end
 
@@ -494,7 +515,6 @@ ttyAPI = {
         writeRaw(tty, tostring(str or "") .. "\n", fg, bg)
         return true
     end,
-    -- Adaptor standard stream (stdout/stderr) pentru sys.io
     createOutputStream = function(id, defaultFg)
         local tty = ttys[id]
         if not tty then return nil, "Invalid TTY" end
@@ -516,24 +536,20 @@ ttyAPI = {
             close = function() return true end,
         }
     end,
-    readLine = function(id, procSys, history, onOtherMsg, completer)
+    readLine = function(id, procSys, history, onOtherMsg, completer, idlePollIntervalProvider)
         local tty = ttys[id]
         if not tty then return nil, "invalid_tty" end
         if not canAccessTTY(tty) then return nil, "permission_denied" end
-
-        -- Daca prompt-ul a depasit ultima coloana, trecem pe randul urmator
         if tty.cx > W then
             writeRaw(tty, "\n", "0", "f")
         end
 
         local buf = ""
-        local pos = 0 -- 0..#buf (pozitia cursorului in buffer)
+        local pos = 0
         local histIdx = history and (#history + 1) or 1
         local startX, startY = tty.cx, tty.cy
         local endKeyCode = K["end"] or K.endKey
         local lastTabKey = nil
-
-        -- Salvam prompt-ul de pe randul initial pentru redesenare dupa lista Tab
         local promptText, promptFg, promptBg = "", "", ""
         if startX > 1 and tty.lines[startY] then
             local pRow = tty.lines[startY]
@@ -612,9 +628,25 @@ ttyAPI = {
             end
         end
 
+        local function getIdlePollTimeout()
+            if type(idlePollIntervalProvider) ~= "function" then return nil end
+            local ok, interval = pcall(idlePollIntervalProvider)
+            if not ok then return nil end
+            interval = tonumber(interval)
+            if not interval or interval ~= interval or interval <= 0
+                or interval == math.huge then
+                return nil
+            end
+            return math.max(0.1, math.min(interval, 10))
+        end
+
         while true do
-            local msg = procSys.ipc.recv()
-            if msg and msg.topic == "proc.signal" and msg.payload and msg.payload.signal == SIGINT then
+            local msg, recvErr = procSys.ipc.recv(getIdlePollTimeout())
+            if not msg then
+                if type(onOtherMsg) == "function" then
+                    onOtherMsg(nil, recvErr)
+                end
+            elseif msg and msg.topic == "proc.signal" and msg.payload and msg.payload.signal == SIGINT then
                 local ex, ey = offsetToPos(#buf)
                 tty.cx = math.max(1, math.min(W, ex))
                 tty.cy = math.max(1, math.min(VIEW_H, ey))
@@ -669,7 +701,6 @@ ttyAPI = {
                                 end
                                 lastTabKey = nil
                             else
-                                -- Cel mai lung prefix comun (LCP)
                                 local lcp = tostring(matches[1])
                                 for i = 2, #matches do
                                     local m = tostring(matches[i])
@@ -697,7 +728,6 @@ ttyAPI = {
                                 else
                                     local tabKey = buf .. "\0" .. tostring(pos)
                                     if lastTabKey == tabKey then
-                                        -- Al doilea Tab: afisam candidatii si redesenam prompt-ul + linia
                                         lastTabKey = nil
                                         if #buf > 0 then
                                             local _, endY = offsetToPos(#buf - 1)
@@ -736,7 +766,6 @@ ttyAPI = {
                                             writeRaw(tty, lineOut .. "\n", "8", "f")
                                         end
 
-                                        -- Redesenam prompt-ul salvat pe randul nou
                                         if #promptText > 0 then
                                             local pRow = tty.lines[tty.cy]
                                             if pRow then
@@ -836,43 +865,47 @@ renderFull()
 
 while true do
     local ev, p1, p2, p3 = sys.proc.yield()
+    local pairedChar = inputState:beginEvent(ev)
+
     if ev == "key" then
-        if p1 == K.leftCtrl or p1 == K.rightCtrl then
-            if not ctrlHeld then
-                ctrlHeld = true
-                ctrlUsed = false
-            end
-        elseif p1 == K.leftAlt or p1 == K.rightAlt then
-            altHeld = true
-            ctrlUsed = true
-        else
-            if ctrlHeld then ctrlUsed = true end
-            local target = (not p2) and detectSwitchKey(p1) or nil
-            if target then
-                switchTTY(target)
-            elseif ctrlHeld and not altHeld and p1 == K.c then
-                if not p2 then sendSigIntActive() end
-            else
-                local fg = ttys[activeId].fgPid
-                if fg then
-                    sys.ipc.send(fg, "tty.input", {
+        local keyInfo, keyErr = inputState:keyDown(p1, p2)
+        if keyInfo and keyInfo.kind == "key" then
+            local modifiers = keyInfo.modifiers
+            local switchTarget = detectSwitchKey(p1)
+            local reserved, reservedReason = TTYInputPolicy.isReservedChord(
+                K, p1, modifiers.ctrl, modifiers.alt)
+            local fg = ttys[activeId].fgPid
+            local route = inputState:bindKeyRoute(
+                keyInfo, fg, reserved == true)
+
+            if route then
+                if reserved then
+                    if not p2 then
+                        if switchTarget then
+                            switchTTY(switchTarget)
+                        elseif reservedReason == "tty.signal.interrupt" then
+                            sendSigIntActive()
+                        end
+                    end
+                elseif not route.suppressed and route.targetPid then
+                    local meta = inputState:metadataForKey(keyInfo)
+                    sys.ipc.send(route.targetPid, "tty.input", {
                         ev = ev, p1 = p1, p2 = p2,
-                        ctrl = ctrlHeld, alt = altHeld,
+                        ctrl = modifiers.ctrl,
+                        alt = modifiers.alt,
+                        shift = modifiers.shift,
+                        altGrCandidate = modifiers.altGrCandidate,
+                        meta = meta,
                     })
                 end
             end
+        elseif not keyInfo and keyErr then
         end
     elseif ev == "key_up" then
-        if p1 == K.leftCtrl or p1 == K.rightCtrl then
-            local wasTap = ctrlHeld and not ctrlUsed and not altHeld
-            ctrlHeld = false
-            ctrlUsed = false
-            if wasTap then
-                local fg = ttys[activeId].fgPid
-                if fg then sys.ipc.send(fg, "tty.input", { ev = "ctrl_menu" }) end
-            end
-        elseif p1 == K.leftAlt or p1 == K.rightAlt then
-            altHeld = false
+        local release = inputState:keyUp(p1)
+        if release and release.ctrlMenu then
+            local fg = ttys[activeId].fgPid
+            if fg then sys.ipc.send(fg, "tty.input", { ev = "ctrl_menu" }) end
         end
     elseif ev == "mouse_click" then
         if p3 == 1 then
@@ -896,14 +929,42 @@ while true do
                 sys.ipc.send(fg, "tty.input", { ev = ev, p1 = p1, p2 = p2, p3 = p3 - 1 })
             end
         end
-    elseif ev == "char" or ev == "paste" then
-        -- Resetam ctrlHeld doar daca nu suntem in AltGr (Ctrl+Alt pe tastaturi europene/RO)
-        if ctrlHeld and not altHeld then
-            ctrlHeld = false
-            ctrlUsed = false
+    elseif ev == "char" then
+        if type(p1) == "string" and #p1 > 0 then
+            inputState:noteCharacterInput()
+            if pairedChar then
+                local targetPid = pairedChar.targetPid
+                local suppressed = pairedChar.suppressed == true or targetPid == nil
+                if not suppressed and targetPid then
+                    local meta = inputState:metadataForChar(pairedChar)
+                    local modifiers = meta.modifiers
+                    sys.ipc.send(targetPid, "tty.input", {
+                        ev = ev, p1 = p1, p2 = p2, p3 = p3,
+                        ctrl = modifiers.ctrl,
+                        alt = modifiers.alt,
+                        shift = modifiers.shift,
+                        altGrCandidate = modifiers.altGrCandidate,
+                        meta = meta,
+                    })
+                end
+            end
         end
-        local fg = ttys[activeId].fgPid
-        if fg then sys.ipc.send(fg, "tty.input", { ev = ev, p1 = p1, p2 = p2, p3 = p3 }) end
+    elseif ev == "paste" then
+        if type(p1) == "string" then
+            inputState:notePaste()
+            local fg = ttys[activeId].fgPid
+            if fg then
+                local modifiers = inputState:getModifiers()
+                sys.ipc.send(fg, "tty.input", {
+                    ev = ev, p1 = p1, p2 = p2, p3 = p3,
+                    ctrl = modifiers.ctrl,
+                    alt = modifiers.alt,
+                    shift = modifiers.shift,
+                    altGrCandidate = modifiers.altGrCandidate,
+                    meta = { version = 1, modifiers = modifiers },
+                })
+            end
+        end
     elseif ev == "terminate" then
         sendSigIntActive()
     elseif ev == "term_resize" then

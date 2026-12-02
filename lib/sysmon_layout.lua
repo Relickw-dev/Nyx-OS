@@ -1,33 +1,85 @@
 -- /lib/sysmon_layout.lua | Pure responsive layout helpers for sysmon.
--- No NyxOS, terminal, filesystem, or hardware access is performed here.
+
 local M = {}
 
 local COMPACT_WIDTH = 72
+
+local FOREGROUND_ROLES = {
+    ["0"] = "foreground",
+    ["4"] = "sectionForeground",
+    ["6"] = "warningForeground",
+    ["8"] = "mutedForeground",
+    ["a"] = "successForeground",
+    ["e"] = "errorForeground",
+}
+
+function M.resolveForeground(token, theme)
+    token = type(token) == "string" and token:lower() or "0"
+    local role = FOREGROUND_ROLES[token]
+    local themed = role and type(theme) == "table" and theme[role] or nil
+    if type(themed) == "string" and #themed == 1
+        and themed:match("^[0-9a-f]$") then
+        return themed
+    end
+    if token:match("^[0-9a-f]$") then return token end
+    return "0"
+end
 
 function M.isCompact(width)
     width = math.floor(tonumber(width) or 0)
     return width < COMPACT_WIDTH
 end
 
--- The footer is a fixed navigation bar, not a page-dependent status line.
--- Keep the same controls and visual position on every page and while scrolling;
--- only the wording density changes to fit the physical terminal width.
-function M.footerText(width)
-    width = math.max(1, math.floor(tonumber(width) or 1))
-    if width >= 76 then
-        return "[1-9,0] Pages | Left/Right Page | Up/Down Scroll | H Events | Q Exit"
-    elseif width >= 60 then
-        return "1-9/0 pages | L/R: page | U/D: scroll | h: events | q: exit"
-    elseif width >= 48 then
-        return "1-0 pages | L/R | U/D scroll | h events | q exit"
-    elseif width >= 36 then
-        return "1-0 | L/R | U/D | h events | q exit"
-    elseif width >= 29 then
-        return "1-0 | arrows | scroll | h | q"
-    elseif width >= 15 then
-        return "1-0 L/R U/D h q"
+local function hintLabels(hints, actionId, valueFilter)
+    local labels, seen = {}, {}
+    for _, hint in ipairs(type(hints) == "table" and hints or {}) do
+        if hint.action == actionId and (not valueFilter or valueFilter(hint.value))
+            and type(hint.label) == "string" and hint.label ~= "" then
+            local normalized = hint.label:lower()
+            if not seen[normalized] then
+                seen[normalized] = true
+                labels[#labels + 1] = hint.label
+            end
+        end
     end
-    return M.fit("1-0 h q", width)
+    return labels
+end
+
+local function oneOrFallback(labels, fallback)
+    return labels[1] or fallback
+end
+
+function M.footerCommands(hints)
+    local pageKeys = hintLabels(hints, "page.select", function(value)
+        return type(value) == "number" and value >= 1 and value <= 10
+    end)
+    local eventKeys = hintLabels(hints, "page.select", function(value) return value == 11 end)
+    local previousKeys = hintLabels(hints, "page.previous")
+    local nextKeys = hintLabels(hints, "page.next")
+    local upKeys = hintLabels(hints, "nav.up")
+    local downKeys = hintLabels(hints, "nav.down")
+    local refreshKeys = hintLabels(hints, "view.refresh")
+    local quitKeys = hintLabels(hints, "app.quit")
+
+    local pageLabel = #pageKeys >= 10 and "1-9,0" or table.concat(pageKeys, ",")
+    local pageNavigation = oneOrFallback(previousKeys, "Left") .. "/"
+        .. oneOrFallback(nextKeys, "Right")
+    local scrolling = oneOrFallback(upKeys, "Up") .. "/" .. oneOrFallback(downKeys, "Down")
+
+    return {
+        { id = "quit", action = "app.quit", label = "Exit",
+            shortcut = table.concat(quitKeys, "/"), compactLabel = "Quit", priority = 100 },
+        { id = "pages", action = "page.select", label = "Pages",
+            shortcut = pageLabel ~= "" and pageLabel or "1-9,0", compactLabel = "Pages", priority = 90 },
+        { id = "page-navigation", label = "Page",
+            shortcut = pageNavigation, compactLabel = "Page", static = true, priority = 80 },
+        { id = "scroll", label = "Scroll",
+            shortcut = scrolling, compactLabel = "Scroll", static = true, priority = 70 },
+        { id = "events", action = "page.select", label = "Events",
+            shortcut = oneOrFallback(eventKeys, "h"), compactLabel = "Events", static = true, priority = 60 },
+        { id = "refresh", action = "view.refresh", label = "Refresh",
+            shortcut = oneOrFallback(refreshKeys, "r"), compactLabel = "Refresh", static = true, priority = 50 },
+    }
 end
 
 local function clean(value)

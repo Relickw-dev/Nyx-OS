@@ -1,28 +1,94 @@
--- /boot/kernel.lua | NyxOS Microkernel (release 0.5.8)
--- Fixuri de securitate & robustete:
---  * Anti-forgery pe yield-uri interne (__pipe__ / __pipe_write__) + iterare raw cu next() in Ring 0
---  * Guard pe rawset, getmetatable(non-table) + table.insert/remove/sort pentru proxy-uri readonlyView / deepFreeze
---  * Pipe-uri cu cursor O(1) + backpressure fara deadlock + tracking readers (EPIPE) + limita 64KB
---  * Fix SIGSTOP/SIGCONT/SIGKILL pe sine, timere expirate in SIGSTOP, ready-queue deduplicat
---  * Normalizare opts.priority inainte de check root, fortare mode="t" in load, topicuri IPC rezervate
---  * Capabilitati pe sys.hal.call, readonlyView pe term/redstone/turtle, wrapper HTTP checkURL & Turtle native
---  * Hotplug auto-mount/unmount pe peripheral / peripheral_detach pentru drive-uri
---  * Instruction-hook time-slicing cu fallback cooperativ si propagare prin coroutine imbricate
+-- /boot/kernel.lua | NyxOS Microkernel (release 0.5.23)
+-- NYXOS-FILE id=kernel kind=kernel abi=3 build=nyxos-0.5.23
 
 local host, luaBase, bootPrint = ...
 
-local KERNEL_VERSION = "NyxOS 0.5.8"
-local WATCHDOG_MS    = 50
-local WATCHDOG_WINDOW = 30 -- secunde fereastra decay pentru hogWarnings
-local WATCHDOG_HOOK_COUNT = 10000 -- instruction budget per process slice
+local SOURCE_READ_CHUNK_BYTES = 4096
+local MAX_KERNEL_COMPONENT_BYTES = 48 * 1024
+local MAX_VFS_BOOT_SOURCE_BYTES = 128 * 1024
+local MAX_SHARED_LIBRARY_SOURCE_BYTES = 192 * 1024
+local MAX_PROCESS_SOURCE_BYTES = 256 * 1024
+
+local function readHandleSource(handle, path, maxBytes)
+    if type(maxBytes) ~= "number" or maxBytes < 0 or maxBytes % 1 ~= 0
+        or maxBytes ~= maxBytes or maxBytes == math.huge or maxBytes == -math.huge then
+        local closeOK, closeResult = luaBase.pcall(function() return handle.close() end)
+        local detail = "invalid source-size limit"
+        if not closeOK then detail = detail .. "; cannot close handle: " .. tostring(closeResult) end
+        return nil, "Cannot read " .. path .. ": " .. detail
+    end
+
+    local chunks = {}
+    local totalBytes = 0
+    local readOK, readDetail = luaBase.pcall(function()
+        if type(handle.read) ~= "function" then
+            error("filesystem handle does not support bounded read()", 0)
+        end
+        while true do
+            local remaining = maxBytes - totalBytes
+            local readSize = math.min(SOURCE_READ_CHUNK_BYTES, remaining + 1)
+            local chunk, detail = handle.read(readSize)
+            if chunk == nil then
+                if detail ~= nil then error(detail, 0) end
+                break
+            end
+            if type(chunk) ~= "string" then
+                error("read() returned " .. type(chunk) .. " instead of text", 0)
+            end
+            if chunk == "" then break end
+            if #chunk > readSize then error("read() exceeded requested size", 0) end
+            if #chunk > remaining then
+                error("source exceeds configured limit of " .. tostring(maxBytes) .. " bytes", 0)
+            end
+            totalBytes = totalBytes + #chunk
+            chunks[#chunks + 1] = chunk
+        end
+    end)
+
+    local source = nil
+    if readOK then
+        local concatOK, concatResult = luaBase.pcall(luaBase.table.concat, chunks)
+        if concatOK then
+            source = concatResult
+        else
+            readOK = false
+            readDetail = concatResult
+        end
+    end
+
+    local closeOK, closeResult, closeDetail = luaBase.pcall(function() return handle.close() end)
+    local closeFailure = nil
+    if not closeOK then
+        closeFailure = closeResult
+    elseif closeResult == false then
+        closeFailure = closeDetail or "close returned false"
+    end
+
+    if not readOK then
+        local detail = "Cannot read " .. path .. ": " .. tostring(readDetail)
+        if closeFailure ~= nil then
+            detail = detail .. "; cannot close handle: " .. tostring(closeFailure)
+        end
+        return nil, detail
+    end
+    if closeFailure ~= nil then
+        return nil, "Cannot close " .. path .. ": " .. tostring(closeFailure)
+    end
+    return source
+end
+
+local KERNEL_VERSION = "NyxOS 0.5.23"
+local KERNEL_ABI = 3
+local BUILD_ID = "nyxos-0.5.23"
+local WATCHDOG_FALLBACK_MIN_MS = 150 
+local WATCHDOG_WINDOW = 30 
+local WATCHDOG_HOOK_COUNT = 10000 
+local WATCHDOG_MAX_DEFERRED_HOOKS = 8
 local KLOG_MAX       = 160
 local ZOMBIE_MAX     = 64
-local PIPE_MAX_BYTES = 65536 -- 64 KB cap anti-OOM per pipe
+local PIPE_MAX_BYTES = 65536
 local MAX_PENDING_WAKEUPS = 64
 
--- =========================================================================
--- 1. Constante: Taste, Semnale POSIX, Prioritati
--- =========================================================================
 local KEYS = {
     space = 32,
     zero = 48, one = 49, two = 50, three = 51, four = 52,
@@ -84,7 +150,6 @@ local PRIORITY_TOPICS = {
     ["__rpc_res__"] = true,
 }
 
--- Topicuri rezervate exclusiv kernel-ului (nu pot fi trimise/publicate din user-space)
 local RESERVED_IPC_TOPICS = {
     ["proc.exit"]           = true,
     ["proc.signal"]         = true,
@@ -104,7 +169,6 @@ local function isReservedIpcTopic(topic)
     return false
 end
 
--- Metode Turtle asincrone care pot returna commandID pe turtle.native (CraftOS-PC / CC)
 local ASYNC_TURTLE_METHODS = {
     forward = true, back = true, up = true, down = true,
     turnLeft = true, turnRight = true,
@@ -121,7 +185,6 @@ local ASYNC_TURTLE_METHODS = {
     detect = true, detectUp = true, detectDown = true,
 }
 
--- Cai de sistem protejate la scriere/stergere (necesita cap 'fs_sys' sau 'root')
 local PROTECTED_SYS_SEGMENTS = {
     ["boot"]        = true,
     ["sys"]         = true,
@@ -136,7 +199,6 @@ local function isProtectedSystemPath(absPath)
     if type(absPath) ~= "string" then return true end
     local firstSeg = absPath:match("^/([^/]+)")
     if not firstSeg then return false end
-    -- Normalizam literele si punctele/spatiile finale (protectie NTFS/Windows)
     local norm = firstSeg:lower():gsub("[%.%s]+$", "")
     return PROTECTED_SYS_SEGMENTS[norm] == true
 end
@@ -145,31 +207,156 @@ local function isReadOnlyMode(mode)
     return mode == nil or mode == "r" or mode == "rb"
 end
 
--- =========================================================================
--- 2. Utilitare, Proxy-uri Tamper-Proof (anti-rawset / anti-getmetatable) & Logger
--- =========================================================================
--- Kernel components are loaded with an isolated Lua base environment and
--- receive dependencies explicitly. This loader is defined before klog because
--- the monotonic clock is required for every kernel timestamp from boot onward.
-local function loadKernelComponent(path)
-    local handle, openErr = host.fs.open(path, "r")
-    if not handle then error("Missing kernel component: " .. path .. " (" .. tostring(openErr) .. ")") end
-    local readOk, source = pcall(function() return handle.readAll() end)
-    local closeOk, closeErr = pcall(function() return handle.close() end)
-    if not readOk then error("Cannot read kernel component " .. path .. ": " .. tostring(source)) end
-    if not closeOk or closeErr == false then
-        error("Cannot close kernel component " .. path .. ": " .. tostring(closeErr))
+local BUILD_CONTRACT = host.buildContract
+if type(BUILD_CONTRACT) ~= "table" or type(BUILD_CONTRACT.manifest) ~= "table"
+    or type(BUILD_CONTRACT.sha256) ~= "function"
+    or type(BUILD_CONTRACT.verified) ~= "table"
+    or BUILD_CONTRACT.verified.stage1 ~= true or BUILD_CONTRACT.verified.kernel ~= true then
+    error("Kernel did not receive a Stage-0/Stage-1 verified build contract")
+end
+local BUILD_MANIFEST = BUILD_CONTRACT.manifest
+if BUILD_MANIFEST.buildId ~= BUILD_ID or BUILD_MANIFEST.kernelVersion ~= KERNEL_VERSION
+    or BUILD_MANIFEST.kernelAbi ~= KERNEL_ABI then
+    error("Kernel ABI or build identifier does not match the build manifest")
+end
+
+local BUILD_STATUS = {
+    verified = {},
+    manifestSha256 = BUILD_CONTRACT.manifestSha256,
+}
+for id, verified in pairs(BUILD_CONTRACT.verified) do
+    if verified == true then BUILD_STATUS.verified[id] = true end
+end
+
+local function buildRecordFor(path, expectedKind, callerLimit)
+    if type(path) ~= "string" or path == "" then
+        error("Kernel source path must be a non-empty string", 3)
     end
+    local record = BUILD_MANIFEST.filesByPath and BUILD_MANIFEST.filesByPath[path]
+    if type(record) ~= "table" then
+        error("Undeclared kernel source in build manifest: " .. path, 3)
+    end
+    if record.kind ~= expectedKind then
+        error("Build manifest kind mismatch for " .. path .. ": expected " .. expectedKind, 3)
+    end
+    if (expectedKind == "factory" or expectedKind == "chunk")
+        and record.abi ~= BUILD_MANIFEST.componentAbi then
+        error("Build component ABI mismatch for " .. path, 3)
+    end
+    if type(record.maxBytes) ~= "number" or record.maxBytes < 1
+        or record.maxBytes > (callerLimit or 0)
+        or type(record.size) ~= "number" or record.size < 1
+        or record.size > record.maxBytes then
+        error("Invalid source ceiling/size in build manifest for " .. path, 3)
+    end
+    for i = 1, #(record.requires or {}) do
+        local dependencyId = record.requires[i]
+        if BUILD_STATUS.verified[dependencyId] ~= true then
+            error("Boot component load-order violation: " .. record.id
+                .. " requires verified component " .. tostring(dependencyId), 3)
+        end
+    end
+    return record
+end
+
+local function verifySourceMarker(source, record)
+    local first, second = source:match("^([^\n]*)\n([^\n]*)")
+    local expected = string.format("-- NYXOS-FILE id=%s kind=%s abi=%d build=%s",
+        record.id, record.kind, record.abi, BUILD_ID)
+    if first ~= expected and second ~= expected then
+        error("Build ABI marker mismatch for " .. record.path .. " (" .. record.id .. ")", 3)
+    end
+end
+
+local function verifyBuildSource(source, path, expectedKind, callerLimit)
+    if type(source) ~= "string" then
+        error("Build source must be a string: " .. tostring(path), 3)
+    end
+    local record = buildRecordFor(path, expectedKind, callerLimit)
+    if #source ~= record.size then
+        error("Build size mismatch for " .. path .. ": expected " .. tostring(record.size)
+            .. ", got " .. tostring(#source), 3)
+    end
+    local digestOK, digest = pcall(BUILD_CONTRACT.sha256, source)
+    if not digestOK or digest ~= record.sha256 then
+        error("Build SHA-256 mismatch for " .. path, 3)
+    end
+    verifySourceMarker(source, record)
+    return record
+end
+
+local function loadKernelChunk(path, expectedKind, callerLimit)
+    local record = buildRecordFor(path, expectedKind, callerLimit)
+    local openOK, handle, openErr = luaBase.pcall(host.fs.open, path, "rb")
+    if not openOK then error("Cannot open kernel source " .. path .. ": " .. tostring(handle)) end
+    if not handle then error("Missing kernel component: " .. path .. " (" .. tostring(openErr) .. ")") end
+    local source, readErr = readHandleSource(handle, path, record.maxBytes)
+    if source == nil then error(readErr) end
+    record = verifyBuildSource(source, path, expectedKind, callerLimit)
     local env = {}
     for key, value in pairs(luaBase) do env[key] = value end
     env._G = env
     local chunk, compileErr = luaBase.load(source, "@" .. path, "t", env)
     if not chunk then error("Kernel component syntax error in " .. path .. ": " .. tostring(compileErr)) end
+    return chunk, record
+end
+
+local function loadKernelComponent(path)
+    local chunk, record = loadKernelChunk(path, "factory", MAX_KERNEL_COMPONENT_BYTES)
     local ok, factory = pcall(chunk)
     if not ok or type(factory) ~= "function" then
         error("Kernel component factory failed for " .. path .. ": " .. tostring(factory))
     end
+    BUILD_STATUS.verified[record.id] = true
     return factory
+end
+
+local function loadVfsBootstrapChunk(path)
+    local chunk, record = loadKernelChunk(path, "chunk", MAX_VFS_BOOT_SOURCE_BYTES)
+    BUILD_STATUS.verified[record.id] = true
+    return chunk
+end
+
+local function buildIntegritySnapshot()
+    local verifiedIds, missingIds = {}, {}
+    for i = 1, #BUILD_MANIFEST.files do
+        local record = BUILD_MANIFEST.files[i]
+        if BUILD_STATUS.verified[record.id] == true then
+            verifiedIds[#verifiedIds + 1] = record.id
+        else
+            missingIds[#missingIds + 1] = record.id
+        end
+    end
+    table.sort(verifiedIds)
+    table.sort(missingIds)
+    local expected = BUILD_MANIFEST.fileCount
+    return {
+        buildId = BUILD_MANIFEST.buildId,
+        kernelVersion = KERNEL_VERSION,
+        stage1Version = BUILD_MANIFEST.stage1Version,
+        stage1Abi = BUILD_MANIFEST.stage1Abi,
+        kernelAbi = KERNEL_ABI,
+        componentAbi = BUILD_MANIFEST.componentAbi,
+        manifestSchema = BUILD_MANIFEST.schema,
+        manifestSha256 = BUILD_STATUS.manifestSha256,
+        expectedFiles = expected,
+        verifiedFiles = #verifiedIds,
+        complete = #verifiedIds == expected and #missingIds == 0,
+        verifiedIds = verifiedIds,
+        missingIds = missingIds,
+    }
+end
+
+local TimeoutPolicyFactory = loadKernelComponent("/boot/timeout_policy.lua")
+local TimeoutPolicy = TimeoutPolicyFactory()
+if type(TimeoutPolicy) ~= "table" or type(TimeoutPolicy.normalize) ~= "function" then
+    error("Timeout policy component returned an invalid interface")
+end
+
+local StreamLimitPolicyFactory = loadKernelComponent("/boot/stream_limit_policy.lua")
+local StreamLimitPolicy = StreamLimitPolicyFactory()
+if type(StreamLimitPolicy) ~= "table" or type(StreamLimitPolicy.normalize) ~= "function" then
+    error("Stream limit policy component returned an invalid interface")
 end
 
 local protectedProxies = setmetatable({}, { __mode = "k" })
@@ -255,27 +442,7 @@ local function klog(level, subsys, msg)
     if #klogBuf > KLOG_MAX then table.remove(klogBuf, 1) end
 end
 
--- Load the process resource manager as a dedicated kernel component. Keeping
--- ownership and cleanup policy outside the syscall implementations makes it
--- possible to add new resource types without duplicating exit-path logic.
-local resourceHandle, resourceOpenErr = host.fs.open("/boot/resource_manager.lua", "r")
-if not resourceHandle then
-    error("Missing kernel component: /boot/resource_manager.lua (" .. tostring(resourceOpenErr) .. ")")
-end
-local resourceSource = resourceHandle.readAll()
-resourceHandle.close()
-local resourceEnv = {}
-for key, value in pairs(luaBase) do resourceEnv[key] = value end
-resourceEnv._G = resourceEnv
-local resourceFactory, resourceCompileErr = luaBase.load(
-    resourceSource, "@/boot/resource_manager.lua", "t", resourceEnv)
-if not resourceFactory then
-    error("Resource manager syntax error: " .. tostring(resourceCompileErr))
-end
-local resourceFactoryOk, resourceManagerFactory = pcall(resourceFactory)
-if not resourceFactoryOk or type(resourceManagerFactory) ~= "function" then
-    error("Resource manager factory initialization failed: " .. tostring(resourceManagerFactory))
-end
+local resourceManagerFactory = loadKernelComponent("/boot/resource_manager.lua")
 local resourceManagerOk, ResourceManager = pcall(resourceManagerFactory, {
     onCleanupError = function(owner, kind, label, err)
         local pid = type(owner) == "table" and owner.pid or "?"
@@ -310,18 +477,62 @@ local function quotaKindsForFailedResources(failedByKind)
     return preserve
 end
 
--- Kernel subsystems share the isolated component loader defined above.
-
 local SchedulerFactory = loadKernelComponent("/boot/scheduler.lua")
 local ReadyQueue = SchedulerFactory({ agingInterval = 5, maxQueued = 128 })
+local WatchdogPolicyFactory = loadKernelComponent("/boot/watchdog_policy.lua")
+local WatchdogPolicy = WatchdogPolicyFactory({
+    maxDeferredHooks = WATCHDOG_MAX_DEFERRED_HOOKS,
+    fallbackMinElapsedMs = WATCHDOG_FALLBACK_MIN_MS,
+    warningWindowSeconds = WATCHDOG_WINDOW,
+    warningsBeforeDemotion = 3,
+    priorityNormal = PRIORITY.NORMAL,
+    priorityIdle = PRIORITY.IDLE,
+})
 local QuotaManagerFactory = loadKernelComponent("/boot/quota_manager.lua")
 local QuotaManager = QuotaManagerFactory()
+
+local ServicePolicyFactory = loadKernelComponent("/boot/service_policy.lua")
+local ServicePolicy = ServicePolicyFactory()
+if type(ServicePolicy) ~= "table" or type(ServicePolicy.restartSettings) ~= "function"
+    or type(ServicePolicy.restartDelay) ~= "function" then
+    error("Service policy component returned an invalid interface")
+end
+
+local ManifestManagerFactory = loadKernelComponent("/boot/manifest_manager.lua")
+local globalQuotaSnapshot = QuotaManager.snapshotGlobal()
+if type(globalQuotaSnapshot) ~= "table" or type(globalQuotaSnapshot.limits) ~= "table" then
+    error("Cannot obtain global quota limits for the service manifest manager")
+end
+local ManifestManager = ManifestManagerFactory({
+    quotaLimits = globalQuotaSnapshot.limits,
+    maxServices = 64,
+    maxDepth = 8,
+    maxEntries = 4096,
+    maxStringBytes = 65536,
+    maxSourceBytes = 65536,
+})
+if type(ManifestManager) ~= "table" or type(ManifestManager.parseJSON) ~= "function"
+    or type(ManifestManager.validate) ~= "function"
+    or type(ManifestManager.validateOrFallback) ~= "function"
+    or type(ManifestManager.selfTest) ~= "function" then
+    error("Manifest manager component returned an invalid interface")
+end
+local manifestManagerSelfTestOK, manifestManagerSelfTestErr = ManifestManager.selfTest()
+if manifestManagerSelfTestOK ~= true then
+    error("Manifest manager parser self-test failed: " .. tostring(manifestManagerSelfTestErr))
+end
+local TimerResourceFactory = loadKernelComponent("/boot/timer_resource.lua")
+local TimerResource = TimerResourceFactory({
+    quotaManager = QuotaManager,
+    cancelTimer = host.os.cancelTimer,
+})
 local RegistryManagerFactory = loadKernelComponent("/boot/registry_manager.lua")
 local RegistryManager = RegistryManagerFactory({
     maxNameLength = 64,
     maxDepth = 8,
     maxEntries = 512,
     maxStringBytes = 16384,
+    quotaManager = QuotaManager,
     onProxy = function(proxy) protectedProxies[proxy] = true end,
 })
 local coreRegistryReserved, coreRegistryReserveErr = RegistryManager.reserveProvider(
@@ -362,10 +573,6 @@ local SpawnPolicy = SpawnPolicyFactory({
 })
 local HalDiagnosticsFactory = loadKernelComponent("/boot/hal_diagnostics.lua")
 
--- Cobalt supports yielding from count hooks. The feature is enabled only
--- after a runtime probe confirms hook-yield behavior; getinfo lets us avoid
--- yielding in the middle of kernel/VFS/TTY critical code. Unsupported hosts
--- retain cooperative scheduling and are reported as such.
 local watchdogSetHook = type(host.debugSetHook) == "function" and host.debugSetHook or nil
 local watchdogGetInfo = type(host.debugGetInfo) == "function" and host.debugGetInfo or nil
 local watchdogHookSupported = false
@@ -373,18 +580,32 @@ local watchdogHookError = nil
 local watchdogHookErrorLogged = false
 local TIME_SLICE_TOKEN = {}
 
--- Do not assume that every Lua host permits yielding from a debug hook.
--- Probe the actual runtime using a short-lived coroutine before enabling it.
--- debug.getinfo is called through pcall below. In Lua's stack model that
--- adds a C frame, followed by isKernelCriticalFrame() and this hook. The first
--- frame whose source can represent the interrupted workload is therefore 4.
--- Keep this in sync with inspectActiveFrame() in the runtime probe.
 local WATCHDOG_ACTIVE_FRAME_LEVEL = 4
+-- These are trusted kernel-owned frames whose manager operations are bounded or
+-- contain explicit yield points. Never add userland services, VFS, or syscall_fs
+-- here: those paths must remain preemptible and protect invariants at syscall boundaries.
 local WATCHDOG_STACK_SCAN_DEPTH = 12
 local WATCHDOG_CRITICAL_SOURCES = {
     ["@/boot/kernel.lua"] = true,
-    ["@/sys/vfs/init.lua"] = true,
-    ["@/sys/modules/tty/init.lua"] = true,
+    ["@/boot/storage_mount_manager.lua"] = true,
+    ["@/boot/kernel/hal_runtime.lua"] = true,
+    ["@/boot/kernel/host_event_manager.lua"] = true,
+    ["@/boot/kernel/timer_manager.lua"] = true,
+    ["@/boot/kernel/lock_manager.lua"] = true,
+    ["@/boot/kernel/ipc_manager.lua"] = true,
+    ["@/boot/kernel/pipe_manager.lua"] = true,
+    ["@/boot/kernel/process_runtime.lua"] = true,
+    ["@/boot/kernel/syscall_api.lua"] = true,
+    ["@/boot/kernel/syscall_hal.lua"] = true,
+    ["@/boot/kernel/syscall_ipc.lua"] = true,
+    ["@/boot/kernel/syscall_lib.lua"] = true,
+    ["@/boot/kernel/syscall_lock.lua"] = true,
+    ["@/boot/kernel/syscall_monitor.lua"] = true,
+    ["@/boot/kernel/syscall_registry.lua"] = true,
+    ["@/boot/kernel/syscall_system.lua"] = true,
+    ["@/boot/kernel/syscall_io.lua"] = true,
+    ["@/boot/kernel/syscall_proc.lua"] = true,
+    ["@/boot/kernel/vfs_boot.lua"] = true,
 }
 
 local function probeInstructionHook()
@@ -393,28 +614,31 @@ local function probeInstructionHook()
     end
 
     local marker = {}
-    local probeFn = function()
+    local probeWorkFn = function()
         local n = 0
         while n < 10000 do n = n + 1 end
+    end
+    local probeFn = function()
+        local protectedOK, protectedErr = pcall(probeWorkFn)
+        if not protectedOK then error(tostring(protectedErr), 0) end
         return "completed-without-hook"
     end
     local probe = coroutine.create(probeFn)
 
-    -- This helper deliberately mirrors the production stack shape:
-    -- pcall(debug.getinfo) -> helper -> hook -> interrupted Lua function.
-    -- Compare function identity so a host with different stack-level rules
-    -- disables preemption instead of enabling an incorrectly classified hook.
     local function inspectActiveFrame()
         local infoOk, info = pcall(watchdogGetInfo, WATCHDOG_ACTIVE_FRAME_LEVEL, "fS")
-        if not infoOk or type(info) ~= "table" or info.func ~= probeFn then
+        if not infoOk or type(info) ~= "table"
+            or (info.func ~= probeFn and info.func ~= probeWorkFn) then
             error("debug.getinfo cannot identify the interrupted Lua frame", 0)
         end
         return info
     end
 
     local hook = function()
-        inspectActiveFrame()
-        coroutine.yield(marker)
+        local info = inspectActiveFrame()
+        if info.func == probeWorkFn then
+            coroutine.yield(marker)
+        end
     end
 
     local setOk, setErr = pcall(watchdogSetHook, probe, hook, "", 1)
@@ -422,24 +646,24 @@ local function probeInstructionHook()
 
     local resumeOk, result = coroutine.resume(probe)
     pcall(watchdogSetHook, probe, nil)
-    if resumeOk and result == marker then
-        return true
-    end
     if not resumeOk then return false, tostring(result) end
-    return false, "debug hook did not yield the probe coroutine"
+    if result ~= marker then
+        return false, "debug hook did not yield the probe coroutine"
+    end
+
+    local resumeAgainOK, finalResult = coroutine.resume(probe)
+    if not resumeAgainOK then return false, tostring(finalResult) end
+    if finalResult ~= "completed-without-hook" then
+        return false, "probe did not resume cleanly after protected yield"
+    end
+    return true
 end
 
 watchdogHookSupported, watchdogHookError = probeInstructionHook()
 
 local function isKernelCriticalFrame()
-    -- Fail closed: if stack inspection itself fails, do not yield from an
-    -- unknown kernel context. The runtime probe should make this exceptional.
     if not watchdogGetInfo then return true end
 
-    -- The process coroutine is entered through one small kernel trampoline.
-    -- It remains on the stack while user code runs, so ignore that exact
-    -- function by identity rather than treating every kernel.lua frame as
-    -- critical. Other kernel/VFS/TTY frames still protect active operations.
     local entryWrapper = currentProc and currentProc.entryWrapper or nil
     for level = WATCHDOG_ACTIVE_FRAME_LEVEL,
         WATCHDOG_ACTIVE_FRAME_LEVEL + WATCHDOG_STACK_SCAN_DEPTH - 1 do
@@ -448,10 +672,13 @@ local function isKernelCriticalFrame()
         if type(info) ~= "table" then break end
 
         if entryWrapper and info.func == entryWrapper then
-            -- Frames below the process entry point belong to the resumer, not
-            -- to this process coroutine, so no further kernel scan is needed.
             break
         end
+
+        if WatchdogPolicy.isExternalCallbackFrame(currentProc, info.func, info.source) then
+            return false
+        end
+
         if WATCHDOG_CRITICAL_SOURCES[info.source or ""] then
             return true
         end
@@ -460,7 +687,19 @@ local function isKernelCriticalFrame()
 end
 
 local function instructionBudgetHook()
-    if (currentProc and currentProc.preemptionDisabled) or isKernelCriticalFrame() then return end
+    local proc = currentProc
+    if not proc then return end
+
+    if proc.preemptionDisabled then
+        WatchdogPolicy.deferHook(proc, "preemption-disabled")
+        return
+    end
+    if isKernelCriticalFrame() then
+        WatchdogPolicy.deferHook(proc, "kernel-critical-frame")
+        return
+    end
+
+    WatchdogPolicy.recordPreemption(proc)
     coroutine.yield(TIME_SLICE_TOKEN)
 end
 
@@ -485,21 +724,11 @@ end
 
 klog("INFO", "KERN", "Booting " .. KERNEL_VERSION)
 
--- =========================================================================
--- 3. Starea Kernel-ului
--- =========================================================================
 local vfs = nil
 local running = true
 local powerAction = "shutdown"
 
-local SCHED = {
-    nextPid = 1,
-    procs = {},
-    procOrder = {},
-    readyQueue = ReadyQueue,
-    exitHistory = {},
-    exitOrder = {},
-    waiters = {},
+local SCHED_METRICS = {
     totalResumes = 0,
     totalCpuMs = 0,
     totalEvents = 0,
@@ -508,37 +737,12 @@ local SCHED = {
     totalWakeupsDropped = 0,
 }
 
-local IPC = {
-    subs = {},
-    registry = {},
-    pendingRpc = {},
-    nextRpcId = 1,
-    nextMessageId = 1,
-    metrics = {
-        attempted = 0,
-        delivered = 0,
-        dropped = 0,
-        payloadBytes = 0,
-        mailboxPayloadBytes = 0,
-        mailboxPayloadHighWater = 0,
-        payloadEntries = 0,
-        mailboxPayloadEntries = 0,
-        mailboxPayloadEntriesHighWater = 0,
-        mailboxHighWater = 0,
-        wakeupFailures = 0,
-        rpcCompleted = 0,
-        rpcTimedOut = 0,
-        rpcFailed = 0,
-    },
-}
-
-local LOCKS = {
-    table = {},
-}
+local ProcessCatalogFactory = loadKernelComponent("/boot/kernel/process_catalog.lua")
+local ProcessCatalog = ProcessCatalogFactory({ exitHistoryCapacity = ZOMBIE_MAX })
 
 local PIPES = {
     nextId = 1,
-    valid = setmetatable({}, { __mode = "k" }),     -- anti-forgery in Ring 0
+    valid = setmetatable({}, { __mode = "k" }),
     writerMap = setmetatable({}, { __mode = "k" }),
     readerMap = setmetatable({}, { __mode = "k" }),
 }
@@ -552,59 +756,22 @@ local claimHostEvent
 local reserveHostEvent
 local bindHostEvent
 local releaseHostEvent
+local trackVfsHandle, wrapOwnedWebsocket, closeUnclaimedEventHandles, routeOwnedHostEvent
 
-local function buildReadonlyTurtle(proc)
-    if type(host.turtle) ~= "table" then return nil end
-
-    local wrapped = {}
-    for k, v in pairs(host.turtle) do
-        if type(v) == "function" then
-            if ASYNC_TURTLE_METHODS[k] then
-                wrapped[k] = function(...)
-                    local pending, reserveErr = reserveHostEvent(
-                        proc, "turtle_response", "turtle:" .. tostring(k))
-                    if not pending then return false, reserveErr end
-
-                    local callResults = table.pack(pcall(v, ...))
-                    if not callResults[1] then
-                        releaseHostEvent(pending, "turtle command call failed")
-                        error(callResults[2], 2)
-                    end
-                    local commandResult = callResults[2]
-                    if type(commandResult) ~= "number" then
-                        releaseHostEvent(pending, "turtle command completed synchronously")
-                        return table.unpack(callResults, 2, callResults.n)
-                    end
-                    if commandResult == -1 then
-                        releaseHostEvent(pending, "turtle command rejected")
-                        return false, "Too many commands"
-                    end
-
-                    local bound, bindErr = bindHostEvent(pending, commandResult)
-                    if not bound then
-                        releaseHostEvent(pending, "turtle command ownership failed")
-                        return false, bindErr
-                    end
-                    while true do
-                        local ev = table.pack(coroutine.yield("turtle_response"))
-                        if ev[1] == "turtle_response" and ev[2] == commandResult then
-                            return table.unpack(ev, 3, ev.n)
-                        end
-                    end
-                end
-            else
-                wrapped[k] = v
-            end
-        end
-    end
-    return readonlyView(wrapped)
-end
+local HalRuntimeFactory = loadKernelComponent("/boot/kernel/hal_runtime.lua")
+local HalRuntime = HalRuntimeFactory({
+    host = host,
+    ASYNC_TURTLE_METHODS = ASYNC_TURTLE_METHODS,
+    readonlyView = readonlyView,
+    reserveHostEvent = function(...) return reserveHostEvent(...) end,
+    bindHostEvent = function(...) return bindHostEvent(...) end,
+    releaseHostEvent = function(...) return releaseHostEvent(...) end,
+})
+local buildReadonlyTurtle = HalRuntime.buildReadonlyTurtle
 
 local HAL = {
     devices = {},
     claims = {},
-    readonlyTerm = host.term and readonlyView(host.term) or nil,
-    readonlyRedstone = host.redstone and readonlyView(host.redstone) or nil,
     profile = {
         id = host.os.getComputerID(),
         label = host.os.getComputerLabel(),
@@ -616,48 +783,7 @@ local HAL = {
     },
 }
 
--- =========================================================================
--- 4. HAL: Detectare Automata, Hotplug & Ownership
--- =========================================================================
-local function classifyPeripheral(name)
-    local pTypes = { host.peripheral.getType(name) }
-    local primary = pTypes[1] or "unknown"
-    local methods = host.peripheral.getMethods(name) or {}
-
-    local category = "peripheral"
-    if primary == "monitor" then
-        category = "display"
-    elseif primary == "modem" then
-        local isWireless = false
-        pcall(function() isWireless = host.peripheral.call(name, "isWireless") end)
-        category = isWireless and "modem_wireless" or "modem_wired"
-    elseif primary == "drive" then
-        category = "storage"
-    elseif primary:lower():find("bridge") or primary:lower():find("chat") or primary:lower():find("detector") then
-        category = "sb4_peripheral"
-    end
-
-    return {
-        name = name,
-        type = primary,
-        types = pTypes,
-        category = category,
-        methods = methods,
-    }
-end
-
-local function halScanAll()
-    HAL.devices = {}
-    if not host.peripheral then return end
-    for _, name in ipairs(host.peripheral.getNames()) do
-        local ok, dev = pcall(classifyPeripheral, name)
-        if ok and dev then
-            HAL.devices[name] = dev
-        end
-    end
-end
-
-halScanAll()
+HalRuntime.scanAll(HAL)
 local HALDiagnostics = HalDiagnosticsFactory({
     getDevice = function(name) return HAL.devices[name] end,
     getOwner = function(name) return HAL.claims[name] end,
@@ -672,9 +798,6 @@ local HALDiagnostics = HalDiagnosticsFactory({
 klog("INFO", "HAL", string.format("ID=%d color=%s turtle=%s",
     HAL.profile.id, tostring(HAL.profile.isColor), tostring(HAL.profile.isTurtle)))
 
--- =========================================================================
--- 5. Ready Queues & IPC
--- =========================================================================
 local function enqueueReady(proc)
     if not proc or proc.state == "dead" or proc.state == "stopped" then
         return false, "Process is not schedulable"
@@ -683,7 +806,7 @@ local function enqueueReady(proc)
     local now = uptime()
     local ok, err = ReadyQueue.enqueue(proc.pid, proc.priority, proc, now)
     if not ok then
-        SCHED.totalWakeupsDropped = SCHED.totalWakeupsDropped + 1
+        SCHED_METRICS.totalWakeupsDropped = SCHED_METRICS.totalWakeupsDropped + 1
         klog("ERROR", "SCHED", string.format("Ready queue rejected PID %d: %s",
             proc.pid, tostring(err)))
         return false, err
@@ -696,7 +819,7 @@ end
 local function queueWakeup(proc, wakeup)
     if not proc or proc.state == "dead" or proc.state == "stopped" then return false end
     if #proc.pendingWakeups >= MAX_PENDING_WAKEUPS then
-        SCHED.totalWakeupsDropped = SCHED.totalWakeupsDropped + 1
+        SCHED_METRICS.totalWakeupsDropped = SCHED_METRICS.totalWakeupsDropped + 1
         klog("WARN", "SCHED", string.format(
             "Wakeup queue limit reached for PID %d (%s)", proc.pid, proc.name))
         return false, "Process wakeup queue full"
@@ -711,7 +834,7 @@ local function queueWakeup(proc, wakeup)
 end
 
 local function enqueueInternal(kind, pid)
-    local proc = SCHED.procs[pid]
+    local proc = ProcessCatalog.getActive(pid)
     if not proc or proc.state == "dead" or proc.state == "stopped" then return false end
     if kind == "__spawn__" then
         if proc.state ~= "ready" then return false end
@@ -725,217 +848,6 @@ local function enqueueInternal(kind, pid)
     return ok, err
 end
 
-local function releaseIpcMessageQuota(message)
-    if not message or message.quotaReleased then return end
-    message.quotaReleased = true
-    if message.quotaLease then
-        QuotaManager.release(message.quotaLease)
-        message.quotaLease = nil
-    end
-    if message.payloadQuotaLease then
-        QuotaManager.release(message.payloadQuotaLease)
-        message.payloadQuotaLease = nil
-    end
-    if message.payloadEntriesLease then
-        QuotaManager.release(message.payloadEntriesLease)
-        message.payloadEntriesLease = nil
-    end
-    if message.metricsAccounted then
-        IPC.metrics.mailboxPayloadBytes = math.max(0,
-            IPC.metrics.mailboxPayloadBytes - (message.payloadBytes or 0))
-        IPC.metrics.mailboxPayloadEntries = math.max(0,
-            IPC.metrics.mailboxPayloadEntries - (message.payloadEntries or 0))
-        message.metricsAccounted = false
-    end
-end
-
-local function ipcRemoveMailbox(proc, index)
-    local message = table.remove(proc.mailbox, index)
-    if message then releaseIpcMessageQuota(message) end
-    return message
-end
-
-local function ipcDeliver(targetPid, fromPid, topic, payload)
-    IPC.metrics.attempted = IPC.metrics.attempted + 1
-    local target = SCHED.procs[targetPid]
-    if not target or target.state == "dead" then
-        IPC.metrics.dropped = IPC.metrics.dropped + 1
-        return false, "No such target process"
-    end
-
-    local topicOk, topicErr = IpcUtils.validateTopic(topic)
-    if not topicOk then
-        IPC.metrics.dropped = IPC.metrics.dropped + 1
-        return false, topicErr
-    end
-
-    local copiedPayload, payloadErr, payloadEntries, payloadBytes = IpcUtils.copyPayload(payload)
-    if payloadErr then
-        IPC.metrics.dropped = IPC.metrics.dropped + 1
-        return false, payloadErr
-    end
-
-    local critical = PRIORITY_TOPICS[topic] == true
-    local quotaKind = critical and "ipc_critical_messages" or "ipc_messages"
-    local byteQuotaKind = critical and "ipc_critical_payload_bytes" or "ipc_payload_bytes"
-    local entryQuotaKind = critical and "ipc_critical_payload_entries" or "ipc_payload_entries"
-    local quotaLease, quotaErr = QuotaManager.acquire(target.quotaState, quotaKind, 1)
-    if not quotaLease then
-        IPC.metrics.dropped = IPC.metrics.dropped + 1
-        return false, quotaErr or "Mailbox message quota exceeded"
-    end
-
-    local payloadQuotaLease
-    if (payloadBytes or 0) > 0 then
-        payloadQuotaLease, quotaErr = QuotaManager.acquire(
-            target.quotaState, byteQuotaKind, payloadBytes)
-        if not payloadQuotaLease then
-            QuotaManager.release(quotaLease)
-            IPC.metrics.dropped = IPC.metrics.dropped + 1
-            return false, quotaErr or "Mailbox payload byte quota exceeded"
-        end
-    end
-
-    local payloadEntriesLease
-    if (payloadEntries or 0) > 0 then
-        payloadEntriesLease, quotaErr = QuotaManager.acquire(
-            target.quotaState, entryQuotaKind, payloadEntries)
-        if not payloadEntriesLease then
-            if payloadQuotaLease then QuotaManager.release(payloadQuotaLease) end
-            QuotaManager.release(quotaLease)
-            IPC.metrics.dropped = IPC.metrics.dropped + 1
-            return false, quotaErr or "Mailbox payload entry quota exceeded"
-        end
-    end
-
-    local message = {
-        id = IPC.nextMessageId,
-        from = fromPid,
-        topic = topic,
-        payload = copiedPayload,
-        time = uptime(),
-        payloadBytes = payloadBytes or 0,
-        payloadEntries = payloadEntries or 0,
-        quotaLease = quotaLease,
-        payloadQuotaLease = payloadQuotaLease,
-        payloadEntriesLease = payloadEntriesLease,
-        metricsAccounted = false,
-    }
-    IPC.nextMessageId = IPC.nextMessageId + 1
-    target.mailbox[#target.mailbox + 1] = message
-
-    -- A message must not be reported as delivered if the target cannot be
-    -- queued for an IPC wakeup. Roll back the appended message and all quota
-    -- leases; a later poll must never observe a message whose sender saw failure.
-    if target.state == "waiting" then
-        local wakeOk, wakeErr = enqueueInternal("__ipc__", targetPid)
-        if not wakeOk then
-            table.remove(target.mailbox, #target.mailbox)
-            releaseIpcMessageQuota(message)
-            IPC.metrics.dropped = IPC.metrics.dropped + 1
-            IPC.metrics.wakeupFailures = IPC.metrics.wakeupFailures + 1
-            return false, wakeErr or "Target process wakeup queue is full"
-        end
-    end
-
-    IPC.metrics.delivered = IPC.metrics.delivered + 1
-    IPC.metrics.payloadBytes = IPC.metrics.payloadBytes + message.payloadBytes
-    IPC.metrics.payloadEntries = IPC.metrics.payloadEntries + message.payloadEntries
-    IPC.metrics.mailboxPayloadBytes = IPC.metrics.mailboxPayloadBytes + message.payloadBytes
-    IPC.metrics.mailboxPayloadEntries = IPC.metrics.mailboxPayloadEntries + message.payloadEntries
-    message.metricsAccounted = true
-    if IPC.metrics.mailboxPayloadBytes > IPC.metrics.mailboxPayloadHighWater then
-        IPC.metrics.mailboxPayloadHighWater = IPC.metrics.mailboxPayloadBytes
-    end
-    if IPC.metrics.mailboxPayloadEntries > IPC.metrics.mailboxPayloadEntriesHighWater then
-        IPC.metrics.mailboxPayloadEntriesHighWater = IPC.metrics.mailboxPayloadEntries
-    end
-    if #target.mailbox > IPC.metrics.mailboxHighWater then
-        IPC.metrics.mailboxHighWater = #target.mailbox
-    end
-    return true
-end
-
-local function ipcPublish(fromPid, topic, payload)
-    local subs = IPC.subs[topic]
-    if not subs then return 0, 0 end
-    local targets = {}
-    for pid in pairs(subs) do targets[#targets + 1] = pid end
-    table.sort(targets)
-    local delivered, dropped = 0, 0
-    for i = 1, #targets do
-        local ok = ipcDeliver(targets[i], fromPid, topic, payload)
-        if ok then delivered = delivered + 1 else dropped = dropped + 1 end
-    end
-    return delivered, dropped
-end
-
--- =========================================================================
--- 6. Kernel Mutex (SIGSTOP-safe)
--- =========================================================================
-local function releaseLockInternal(name, ownerPid)
-    local lk = LOCKS.table[name]
-    if not lk or lk.owner ~= ownerPid then return false, "Lock not held by caller" end
-
-    local ownerProc = SCHED.procs[ownerPid]
-    if ownerProc then ownerProc.locks[name] = nil end
-    if lk.ownerLease then
-        local released, releaseErr = QuotaManager.release(lk.ownerLease)
-        lk.ownerLease = nil
-        if not released then
-            klog("WARN", "LOCK", string.format(
-                "PID %d lock quota release failed for '%s': %s",
-                ownerPid, name, tostring(releaseErr)))
-        end
-    end
-
-    local i = 1
-    while i <= #lk.waiters do
-        local nextPid = lk.waiters[i]
-        local np = SCHED.procs[nextPid]
-        if not np or np.state == "dead" then
-            table.remove(lk.waiters, i)
-            if np and np.waitingLockLease then
-                QuotaManager.release(np.waitingLockLease)
-                np.waitingLockLease = nil
-            end
-        elseif np.state ~= "stopped" then
-            local waiterLease = np.waitingLockLease
-            if not waiterLease or not waiterLease.active then
-                table.remove(lk.waiters, i)
-                np.waitingLock = nil
-                np.waitingLockLease = nil
-                klog("WARN", "LOCK", string.format(
-                    "Discarded waiter PID %d without an active quota lease for '%s'",
-                    nextPid, name))
-            else
-                table.remove(lk.waiters, i)
-                lk.owner = nextPid
-                lk.ownerLease = waiterLease
-                np.locks[name] = waiterLease
-                np.waitingLock = nil
-                np.waitingLockLease = nil
-                enqueueInternal("__lock__", nextPid)
-                return true
-            end
-        else
-            -- SIGSTOP keeps the waiter and its quota reservation until SIGCONT.
-            i = i + 1
-        end
-    end
-
-    if #lk.waiters == 0 then
-        LOCKS.table[name] = nil
-    else
-        lk.owner = nil
-    end
-    return true
-end
-
--- =========================================================================
--- 7. Process-owned resources (timers and VFS handles)
--- =========================================================================
-local TIMER_OWNERS = {}
 local HOST_EVENT_OWNERS = {
     http_check = {},
     http_request = {},
@@ -943,70 +855,59 @@ local HOST_EVENT_OWNERS = {
     turtle_response = {},
 }
 
-local function startTrackedTimer(proc, seconds)
-    local duration = tonumber(seconds)
-    if not duration or duration < 0 or duration ~= duration
-        or duration == math.huge or duration == -math.huge then
-        error("Invalid timer duration", 3)
-    end
+local TimerManagerFactory = loadKernelComponent("/boot/kernel/timer_manager.lua")
+local TimerManager = TimerManagerFactory({
+    hostOS = host.os,
+    QuotaManager = QuotaManager,
+    ResourceManager = ResourceManager,
+    TimerResource = TimerResource,
+    TimeoutPolicy = TimeoutPolicy,
+    klog = klog,
+})
+local startTrackedTimer = TimerManager.start
+local releaseTrackedTimer = TimerManager.release
 
-    local quotaLease, quotaErr = QuotaManager.acquire(proc.quotaState, "timers", 1)
-    if not quotaLease then
-        error("Resource quota exceeded: " .. tostring(quotaErr), 3)
-    end
+local LockManagerFactory = loadKernelComponent("/boot/kernel/lock_manager.lua")
+local LockManager = LockManagerFactory({
+    ProcessCatalog = ProcessCatalog,
+    QuotaManager = QuotaManager,
+    TimerManager = TimerManager,
+    TimeoutPolicy = TimeoutPolicy,
+    enqueueInternal = enqueueInternal,
+    klog = klog,
+})
+local IPCManagerFactory = loadKernelComponent("/boot/kernel/ipc_manager.lua")
+local IPCManager = IPCManagerFactory({
+    ProcessCatalog = ProcessCatalog,
+    QuotaManager = QuotaManager,
+    IpcUtils = IpcUtils,
+    PRIORITY_TOPICS = PRIORITY_TOPICS,
+    uptime = uptime,
+    enqueueInternal = enqueueInternal,
+    TimerManager = TimerManager,
+    klog = klog,
+})
+local ipcDeliver = IPCManager.deliver
+local ipcPublish = IPCManager.publish
 
-    local timerOk, tid = pcall(host.os.startTimer, duration)
-    if not timerOk or type(tid) ~= "number" then
-        QuotaManager.release(quotaLease)
-        error("Cannot start host timer: " .. tostring(tid), 3)
+local function clearPipeReadWakeups(proc, timerId)
+    if not proc then return end
+    local pending = proc.pendingWakeups or {}
+    local write = 1
+    for read = 1, #pending do
+        local wakeup = pending[read]
+        local event = wakeup and not wakeup.internal and wakeup.event or nil
+        local isTimer = event and event[1] == "timer" and event[2] == timerId
+        local isPipe = wakeup and wakeup.internal and wakeup.kind == "__pipe__"
+        if not isTimer and not isPipe then
+            pending[write] = wakeup
+            write = write + 1
+        end
     end
-    if TIMER_OWNERS[tid] then
-        -- Never cancel a duplicate identifier here: cancellation could destroy
-        -- the timer already owned by another process. Release only our quota.
-        QuotaManager.release(quotaLease)
-        error("Host timer identifier is already owned", 3)
-    end
-    local record = {
-        id = tid,
-        resourceId = nil,
-        fired = false,
-        wakeQueued = false,
-    }
-    local resourceId, registerErr = ResourceManager.register(
-        proc.resources, "timer", function(reason)
-            proc.timers[tid] = nil
-            local owner = TIMER_OWNERS[tid]
-            if owner and owner.record == record then TIMER_OWNERS[tid] = nil end
-            local cancelOk, cancelErr = true, nil
-            if reason ~= "timer fired" then
-                local ok, result, detail = pcall(host.os.cancelTimer, tid)
-                if not ok then
-                    cancelOk, cancelErr = false, tostring(result)
-                elseif result == false then
-                    cancelOk, cancelErr = false, tostring(detail or "Host refused to cancel timer")
-                end
-            end
-            local quotaReleased, quotaReleaseErr = QuotaManager.release(quotaLease)
-            if not cancelOk then return false, cancelErr end
-            if not quotaReleased then return false, tostring(quotaReleaseErr) end
-            return true
-        end, "timer:" .. tostring(tid))
-
-    if not resourceId then
-        pcall(host.os.cancelTimer, tid)
-        QuotaManager.release(quotaLease)
-        error("Cannot register timer resource: " .. tostring(registerErr), 3)
-    end
-    record.resourceId = resourceId
-    proc.timers[tid] = record
-    TIMER_OWNERS[tid] = { proc = proc, record = record }
-    return tid
-end
-
-local function releaseTrackedTimer(proc, tid, reason)
-    local record = proc and proc.timers and proc.timers[tid]
-    if not record then return false end
-    return ResourceManager.release(proc.resources, record.resourceId, reason or "timer cancelled")
+    for index = write, #pending do pending[index] = nil end
+    proc.pendingWakeups = pending
+    if proc.queuedInternal then proc.queuedInternal["__pipe__"] = nil end
+    TimerManager.markWakeQueued(proc, timerId, false)
 end
 
 local function processMatchesExternalFilter(proc, eventName)
@@ -1022,19 +923,25 @@ local function processMatchesExternalFilter(proc, eventName)
 end
 
 local function queueExpiredProcessTimers(proc)
-    if not proc or proc.state ~= "waiting" or not processMatchesExternalFilter(proc, "timer") then
-        return
-    end
-    -- The host timer event is the source of truth for expiration. Do not
-    -- infer expiration from wall-clock deadlines: UTC can jump and timer
-    -- scheduling may be quantized differently from os.epoch().
-    for timerId, record in pairs(proc.timers) do
-        if record.fired and not record.wakeQueued then
-            record.wakeQueued = true
+    if not proc then return end
+    local canQueueTimer = proc.state == "waiting"
+        and processMatchesExternalFilter(proc, "timer")
+
+    local timers = TimerManager.list(proc)
+    for i = 1, #timers do
+        local timer = timers[i]
+        local timerId = timer.id
+        if timer.fired then
+            LockManager.onTimerObserved(proc, timerId)
+        end
+        local lockWakePending = LockManager.hasCommittedWake(proc, timerId)
+        if timer.fired and timer.rpcManaged ~= true
+            and not lockWakePending and canQueueTimer and not timer.wakeQueued then
+            TimerManager.markWakeQueued(proc, timerId, true)
             local event = { n = 2, "timer", timerId }
             local ok, err = queueWakeup(proc, { internal = false, event = event })
             if not ok then
-                record.wakeQueued = false
+                TimerManager.markWakeQueued(proc, timerId, false)
                 klog("WARN", "RESOURCE", "Could not queue expired timer "
                     .. tostring(timerId) .. ": " .. tostring(err))
             end
@@ -1042,1012 +949,88 @@ local function queueExpiredProcessTimers(proc)
     end
 end
 
-local function trackVfsHandle(proc, rawHandle, path)
-    if type(rawHandle) ~= "table" then
-        return nil, "Host filesystem returned an invalid file handle"
-    end
-    local closeLookupOk, rawClose = pcall(function() return rawHandle.close end)
-    if not closeLookupOk or type(rawClose) ~= "function" then
-        return nil, "Host filesystem handle is missing close()"
-    end
+local HostEventManagerFactory = loadKernelComponent("/boot/kernel/host_event_manager.lua")
+local HostEventManager = HostEventManagerFactory({
+    HOST_EVENT_OWNERS = HOST_EVENT_OWNERS,
+    QuotaManager = QuotaManager,
+    ResourceManager = ResourceManager,
+    klog = klog,
+    ProcessCatalog = ProcessCatalog,
+    processMatchesExternalFilter = processMatchesExternalFilter,
+    queueWakeup = queueWakeup,
+})
+trackVfsHandle = HostEventManager.trackVfsHandle
+reserveHostEvent = HostEventManager.reserveHostEvent
+bindHostEvent = HostEventManager.bindHostEvent
+claimHostEvent = HostEventManager.claimHostEvent
+releaseHostEvent = HostEventManager.releaseHostEvent
+wrapOwnedWebsocket = HostEventManager.wrapOwnedWebsocket
+closeUnclaimedEventHandles = HostEventManager.closeUnclaimedEventHandles
+routeOwnedHostEvent = HostEventManager.routeOwnedHostEvent
+
+local PipeRuntimeFactory = loadKernelComponent("/boot/kernel/pipe_manager.lua")
+local PipeRuntime = PipeRuntimeFactory({
+    ProcessCatalog = ProcessCatalog,
+    PIPES = PIPES,
+    PIPE_MAX_BYTES = PIPE_MAX_BYTES,
+    QuotaManager = QuotaManager,
+    ResourceManager = ResourceManager,
+    TimerManager = TimerManager,
+    enqueueInternal = enqueueInternal,
+    getCurrentProc = function() return currentProc end,
+    klog = klog,
+    startTrackedTimer = startTrackedTimer,
+    TimeoutPolicy = TimeoutPolicy,
+    clearPipeReadWakeups = clearPipeReadWakeups,
+    releaseTrackedTimer = releaseTrackedTimer,
+    StreamLimitPolicy = StreamLimitPolicy,
+})
+local pipeAvailable = PipeRuntime.pipeAvailable
+local releasePipeBytes = PipeRuntime.releasePipeBytes
+local compactPipe = PipeRuntime.compactPipe
+local wakePipeWaiters = PipeRuntime.wakePipeWaiters
+local wakePipeWriteWaiters = PipeRuntime.wakePipeWriteWaiters
+local maybeFinalizePipe = PipeRuntime.maybeFinalizePipe
+local closePipeWriteRef = PipeRuntime.closePipeWriteRef
+local closePipeReadRef = PipeRuntime.closePipeReadRef
+local hasPipeReference = PipeRuntime.hasPipeReference
+local createPipe = PipeRuntime.createPipe
+
+local ProcessRuntimeFactory = loadKernelComponent("/boot/kernel/process_runtime.lua")
+local ProcessRuntime = ProcessRuntimeFactory({
+    ReadyQueue = ReadyQueue,
+    SchedulerMetrics = SCHED_METRICS,
+    ProcessCatalog = ProcessCatalog,
+    uptime = uptime,
+    shallowCopy = shallowCopy,
+    IPCManager = IPCManager,
+    RegistryManager = RegistryManager,
+    TimerManager = TimerManager,
+    ResourceManager = ResourceManager,
+    QuotaManager = QuotaManager,
+    klog = klog,
+    LockManager = LockManager,
+    PIPES = PIPES,
+    HAL = HAL,
+    ipcPublish = ipcPublish,
+    ipcDeliver = ipcDeliver,
+    closePipeWriteRef = closePipeWriteRef,
+    closePipeReadRef = closePipeReadRef,
+    quotaKindsForFailedResources = quotaKindsForFailedResources,
+    enqueueInternal = enqueueInternal,
+    SIGNALS = SIGNALS,
+    SIGNAL_NAMES = SIGNAL_NAMES,
+    getCurrentProc = function() return currentProc end,
+    setCurrentProc = function(proc) currentProc = proc end,
+    pipeAvailable = pipeAvailable,
+    PIPE_MAX_BYTES = PIPE_MAX_BYTES,
+    queueExpiredProcessTimers = queueExpiredProcessTimers,
+    WatchdogPolicy = WatchdogPolicy,
+    TIME_SLICE_TOKEN = TIME_SLICE_TOKEN,
+})
+local deliverSignal = ProcessRuntime.deliverSignal
+local resumeProcess = ProcessRuntime.resumeProcess
 
-    local quotaLease, quotaErr = QuotaManager.acquire(proc.quotaState, "file_handles", 1)
-    if not quotaLease then
-        local function retryUnaccountedClose()
-            local closeOk, closeResult, closeDetail = pcall(rawClose)
-            if not closeOk then return false, tostring(closeResult) end
-            if closeResult == false then
-                return false, tostring(closeDetail or "Host refused to close file handle")
-            end
-            return true
-        end
-        local closeOk, closeResult, closeDetail = pcall(rawClose)
-        if not closeOk or closeResult == false then
-            local closeErr = tostring(closeOk and (closeDetail or "Host refused to close file handle") or closeResult)
-            local orphanId, orphanErr = ResourceManager.registerOrphan(
-                "file_handle", retryUnaccountedClose, path, proc)
-            klog("ERROR", "RESOURCE", "Unaccounted file handle cleanup failed for PID "
-                .. tostring(proc.pid) .. " (" .. tostring(path) .. "): " .. closeErr
-                .. (orphanId and ("; orphan=" .. tostring(orphanId)) or "")
-                .. (orphanErr and ("; orphan registration failed: " .. tostring(orphanErr)) or ""))
-            return nil, "Resource quota exceeded: " .. tostring(quotaErr)
-                .. "; handle close failed: " .. closeErr
-        end
-        return nil, "Resource quota exceeded: " .. tostring(quotaErr)
-    end
-
-    -- trackHandle owns the lease through its onClosed callback. If registry
-    -- registration fails, it closes the raw handle or transfers the complete
-    -- close-and-release callback to the kernel orphan registry. Do not release
-    -- the lease here: doing so would undercount a handle whose close failed.
-    local tracked, trackErr = ResourceManager.trackHandle(
-        proc.resources, rawHandle, path, function()
-            return QuotaManager.release(quotaLease)
-        end)
-    if not tracked then
-        return nil, trackErr
-    end
-    return tracked
-end
-
-reserveHostEvent = function(proc, family, label)
-    if type(proc) ~= "table" or proc.state == "dead" then
-        return nil, "Invalid event owner"
-    end
-    local familyOwners = HOST_EVENT_OWNERS[family]
-    if type(familyOwners) ~= "table" then
-        return nil, "Unsupported host event ownership family"
-    end
-    local quotaLease, quotaErr = QuotaManager.acquire(
-        proc.quotaState, "pending_host_events", 1)
-    if not quotaLease then
-        return nil, "Resource quota exceeded: " .. tostring(quotaErr)
-    end
-
-    local record = {
-        proc = proc,
-        family = family,
-        key = nil,
-        label = tostring(label or family),
-        active = true,
-        resourceId = nil,
-        handle = nil,
-        handleClosed = false,
-    }
-    local resourceId, registerErr = ResourceManager.register(
-        proc.resources, "host_event", function()
-            if record.key ~= nil and familyOwners[record.key] == record then
-                familyOwners[record.key] = nil
-            end
-            record.active = false
-            if record.handle and not record.handleClosed then
-                local closeOk, closeResult, closeDetail = pcall(function()
-                    return record.handle.close()
-                end)
-                if not closeOk or closeResult == false then
-                    return false, "Owned host handle close failed: "
-                        .. tostring(closeOk and closeDetail or closeResult)
-                end
-                record.handleClosed = true
-                record.handle = nil
-            end
-            local released, releaseErr = QuotaManager.release(quotaLease)
-            if not released then return false, tostring(releaseErr) end
-            return true
-        end, record.label)
-    if not resourceId then
-        QuotaManager.release(quotaLease)
-        return nil, registerErr
-    end
-    record.resourceId = resourceId
-    return record
-end
-
-bindHostEvent = function(record, key)
-    if type(record) ~= "table" or not record.active then
-        return false, "Invalid pending host event reservation"
-    end
-    if type(key) ~= "string" and type(key) ~= "number" then
-        return false, "Invalid host event ownership key"
-    end
-    local familyOwners = HOST_EVENT_OWNERS[record.family]
-    if not familyOwners then return false, "Unsupported host event ownership family" end
-    local existing = familyOwners[key]
-    if existing and existing.active then
-        return false, "An operation for this host event key is already active"
-    end
-    record.key = key
-    familyOwners[key] = record
-    return true
-end
-
-claimHostEvent = function(proc, family, key, label)
-    local record, reserveErr = reserveHostEvent(proc, family, label)
-    if not record then return nil, reserveErr end
-    local bound, bindErr = bindHostEvent(record, key)
-    if not bound then
-        releaseHostEvent(record, "host event ownership key rejected")
-        return nil, bindErr
-    end
-    return record
-end
-
-releaseHostEvent = function(record, reason)
-    if type(record) ~= "table" or not record.resourceId then return false end
-    return ResourceManager.release(record.proc.resources, record.resourceId,
-        reason or "host event completed")
-end
-
-local function wrapOwnedWebsocket(record, rawHandle)
-    if type(rawHandle) ~= "table" then
-        return nil, "Invalid websocket response handle"
-    end
-    local closeOk, rawClose = pcall(function() return rawHandle.close end)
-    if not closeOk or type(rawClose) ~= "function" then
-        return nil, "Websocket handle is missing close()"
-    end
-
-    record.handle = rawHandle
-    record.handleClosed = false
-    local proxy = {}
-    local methods = {}
-    local function close()
-        if record.handleClosed then return true end
-        local ok, result, detail = pcall(rawClose)
-        if not ok or result == false then
-            return false, tostring(ok and detail or result)
-        end
-        record.handleClosed = true
-        record.handle = nil
-        local released, releaseErr = releaseHostEvent(record, "websocket closed by owner")
-        if not released then return false, tostring(releaseErr) end
-        return true
-    end
-
-    setmetatable(proxy, {
-        __index = function(_, key)
-            if key == "close" then return close end
-            if methods[key] then return methods[key] end
-            local ok, member = pcall(function() return rawHandle[key] end)
-            if not ok then error(member, 2) end
-            if type(member) ~= "function" then return member end
-            local wrapped = function(...)
-                if record.handleClosed then error("Attempt to use a closed websocket", 2) end
-                local args = table.pack(...)
-                if args.n > 0 and args[1] == proxy then
-                    for i = 1, args.n - 1 do args[i] = args[i + 1] end
-                    args[args.n] = nil
-                    args.n = args.n - 1
-                end
-                return member(table.unpack(args, 1, args.n))
-            end
-            methods[key] = wrapped
-            return wrapped
-        end,
-        __newindex = function() error("Websocket handles are not assignable", 2) end,
-        __metatable = false,
-    })
-    return proxy
-end
-
-local function closeUnclaimedEventHandles(event)
-    if type(event) ~= "table" then return end
-    local candidate
-    if event[1] == "http_success" then
-        candidate = event[3]
-    elseif event[1] == "http_failure" then
-        candidate = event[4]
-    elseif event[1] == "websocket_success" then
-        candidate = event[3]
-    end
-    if type(candidate) == "table" then
-        local ok, closeMethod = pcall(function() return candidate.close end)
-        if ok and type(closeMethod) == "function" then pcall(closeMethod) end
-    end
-end
-
-local function routeOwnedHostEvent(event, rule)
-    local familyOwners = HOST_EVENT_OWNERS[rule.family]
-    local key = event[rule.keyIndex or 2]
-    local record = familyOwners and familyOwners[key] or nil
-    if not record or not record.active then
-        closeUnclaimedEventHandles(event)
-        return
-    end
-
-    local proc = record.proc
-    if not proc or SCHED.procs[proc.pid] ~= proc then
-        closeUnclaimedEventHandles(event)
-        releaseHostEvent(record, "host event owner exited")
-        return
-    end
-    if proc.state ~= "waiting" or not processMatchesExternalFilter(proc, event[1]) then
-        if event[1] == "websocket_message" then
-            -- Like filtered CraftOS event queues, a message may be discarded
-            -- while the owner waits for another event. Keep the connection
-            -- ownership alive for subsequent websocket events.
-            return
-        end
-        closeUnclaimedEventHandles(event)
-        if event[1] == "websocket_closed" then
-            record.handleClosed = true
-            record.handle = nil
-        end
-        releaseHostEvent(record, "host event had no matching waiter")
-        return
-    end
-
-    if event[1] == "http_success" and type(event[3]) == "table" then
-        local response, responseErr = trackVfsHandle(proc, event[3], "http:" .. tostring(key))
-        if response then
-            event[3] = response
-        else
-            event = { n = 3, "http_failure", key, tostring(responseErr) }
-        end
-    elseif event[1] == "http_failure" and type(event[4]) == "table" then
-        local response, responseErr = trackVfsHandle(proc, event[4], "http-error:" .. tostring(key))
-        if response then
-            event[4] = response
-        else
-            event[4] = nil
-            event.n = 3
-        end
-    elseif event[1] == "websocket_success" then
-        local websocket, websocketErr = wrapOwnedWebsocket(record, event[3])
-        if not websocket then
-            event = { n = 3, "websocket_failure", key, tostring(websocketErr) }
-        else
-            event[3] = websocket
-        end
-    end
-
-    if not processMatchesExternalFilter(proc, event[1]) then
-        closeUnclaimedEventHandles(event)
-        releaseHostEvent(record, "host event did not match waiting filter")
-        return
-    end
-
-    local queued, queueErr = queueWakeup(proc, { internal = false, event = event })
-    if not queued then
-        closeUnclaimedEventHandles(event)
-        releaseHostEvent(record, "host event could not be queued")
-        klog("WARN", "EVENT", "Could not deliver owned event to PID "
-            .. tostring(proc.pid) .. ": " .. tostring(queueErr))
-        return
-    end
-
-    if event[1] == "websocket_success" or event[1] == "websocket_message" then
-        return
-    end
-    if event[1] == "websocket_closed" then
-        record.handleClosed = true
-        record.handle = nil
-    end
-    releaseHostEvent(record, "host event completed")
-end
-
--- =========================================================================
--- 8. Kernel Pipes Refcounted (Cursor O(1) + Backpressure + EPIPE + 64KB Cap)
--- =========================================================================
-local function pipeAvailable(pipe)
-    return math.max(0, #pipe.data - pipe.readPos + 1)
-end
-
-local function releasePipeBytes(pipe, amount)
-    local remaining = math.max(0, math.floor(tonumber(amount) or 0))
-    while remaining > 0 and pipe.bufferSegmentHead <= pipe.bufferSegmentTail do
-        local segment = pipe.bufferSegments[pipe.bufferSegmentHead]
-        local take = math.min(remaining, segment.length)
-        segment.length = segment.length - take
-        remaining = remaining - take
-        pipe.bufferedBytes = math.max(0, pipe.bufferedBytes - take)
-        local resizeOk, resizeErr = QuotaManager.resize(segment.lease, segment.length)
-        if not resizeOk then
-            klog("ERROR", "QUOTA", "Pipe buffer quota release failed: " .. tostring(resizeErr))
-        end
-        if segment.length == 0 then
-            pipe.bufferSegments[pipe.bufferSegmentHead] = nil
-            pipe.bufferSegmentHead = pipe.bufferSegmentHead + 1
-        end
-    end
-    if pipe.bufferSegmentHead > pipe.bufferSegmentTail then
-        pipe.bufferSegments = {}
-        pipe.bufferSegmentHead = 1
-        pipe.bufferSegmentTail = 0
-    end
-end
-
-local function compactPipe(pipe)
-    if pipe.readPos > #pipe.data then
-        pipe.data = ""
-        pipe.readPos = 1
-    elseif (pipe.readPos > 4096 and pipe.readPos > (#pipe.data / 2))
-        or (#pipe.data > PIPE_MAX_BYTES and pipe.readPos > 1)
-    then
-        pipe.data = pipe.data:sub(pipe.readPos)
-        pipe.readPos = 1
-    end
-end
-
-local function wakePipeWaiters(pipe)
-    for pid in pairs(pipe.waiters) do
-        local p = SCHED.procs[pid]
-        if not p or p.state == "dead" then
-            pipe.waiters[pid] = nil
-        elseif p.state == "waiting" then
-            pipe.waiters[pid] = nil
-            enqueueInternal("__pipe__", pid)
-        end
-    end
-end
-
-local function wakePipeWriteWaiters(pipe)
-    for pid in pairs(pipe.writeWaiters) do
-        local p = SCHED.procs[pid]
-        if not p or p.state == "dead" then
-            pipe.writeWaiters[pid] = nil
-        elseif p.state == "waiting" then
-            pipe.writeWaiters[pid] = nil
-            enqueueInternal("__pipe_write__", pid)
-        end
-    end
-end
-
-local function maybeFinalizePipe(pipe)
-    if pipe and pipe.writers == 0 and pipe.readers == 0 and not pipe.quotaReleased then
-        if pipe.bufferedBytes > 0 then releasePipeBytes(pipe, pipe.bufferedBytes) end
-        pipe.quotaReleased = true
-        if pipe.globalPipeQuota then
-            QuotaManager.release(pipe.globalPipeQuota)
-            pipe.globalPipeQuota = nil
-        end
-        if pipe.ownerResourceId and pipe.ownerProc and pipe.ownerProc.resources then
-            ResourceManager.release(pipe.ownerProc.resources, pipe.ownerResourceId, "pipe closed")
-            pipe.ownerResourceId = nil
-        end
-        PIPES.valid[pipe] = nil
-    end
-end
-
-local function closePipeWriteRef(pipe, proc)
-    if not pipe or not proc then return end
-    local refs = proc.writePipes[pipe] or 0
-    if refs <= 0 then return end
-    proc.writePipes[pipe] = (refs > 1) and (refs - 1) or nil
-    pipe.writers = math.max(0, pipe.writers - 1)
-    if pipe.writers == 0 and not pipe.closed then
-        pipe.closed = true
-        wakePipeWaiters(pipe)
-        wakePipeWriteWaiters(pipe)
-    end
-    maybeFinalizePipe(pipe)
-end
-
-local function closePipeReadRef(pipe, proc)
-    if not pipe or not proc then return end
-    local refs = proc.readPipes[pipe] or 0
-    if refs <= 0 then return end
-    proc.readPipes[pipe] = (refs > 1) and (refs - 1) or nil
-    pipe.readers = math.max(0, pipe.readers - 1)
-    if pipe.readers == 0 and not pipe.broken then
-        pipe.broken = true
-        releasePipeBytes(pipe, pipeAvailable(pipe))
-        pipe.data = "" -- release buffered RAM immediately when no readers remain
-        pipe.readPos = 1
-        wakePipeWaiters(pipe)
-        wakePipeWriteWaiters(pipe)
-    end
-    maybeFinalizePipe(pipe)
-end
-
-local function createPipe(ownerProc)
-    local localPipeQuota, localQuotaErr = QuotaManager.acquireLocal(ownerProc.quotaState, "pipes", 1)
-    if not localPipeQuota then return nil, localQuotaErr end
-    local globalPipeQuota, globalQuotaErr = QuotaManager.acquireGlobal("pipes", 1)
-    if not globalPipeQuota then
-        QuotaManager.release(localPipeQuota)
-        return nil, globalQuotaErr
-    end
-
-    local pipe = {
-        id = PIPES.nextId,
-        data = "",
-        readPos = 1,
-        writers = 1,
-        readers = 1,
-        closed = false,
-        broken = false,
-        waiters = {},
-        writeWaiters = {},
-        ownerProc = ownerProc,
-        globalPipeQuota = globalPipeQuota,
-        bufferSegments = {},
-        bufferSegmentHead = 1,
-        bufferSegmentTail = 0,
-        bufferedBytes = 0,
-        quotaReleased = false,
-    }
-    local ownerResourceId, ownerResourceErr = ResourceManager.register(
-        ownerProc.resources, "pipe_quota", function()
-            return QuotaManager.release(localPipeQuota)
-        end, "pipe:" .. tostring(PIPES.nextId))
-    if not ownerResourceId then
-        QuotaManager.release(globalPipeQuota)
-        QuotaManager.release(localPipeQuota)
-        return nil, ownerResourceErr
-    end
-    pipe.ownerResourceId = ownerResourceId
-
-    PIPES.nextId = PIPES.nextId + 1
-    PIPES.valid[pipe] = true
-    ownerProc.writePipes[pipe] = (ownerProc.writePipes[pipe] or 0) + 1
-    ownerProc.readPipes[pipe]  = (ownerProc.readPipes[pipe] or 0) + 1
-
-    local function appendData(str)
-        str = tostring(str)
-        if pipe.closed or pipe.broken then return false, "Broken pipe" end
-        if #str == 0 then return true end
-
-        local caller = currentProc or ownerProc
-        local pos = 1
-        local len = #str
-
-        while pos <= len do
-            if pipe.closed or pipe.broken then return false, "Broken pipe" end
-            compactPipe(pipe)
-            local free = PIPE_MAX_BYTES - pipeAvailable(pipe)
-            if free > 0 then
-                local take = math.min(free, len - pos + 1)
-                local lastSegment = pipe.bufferSegments[pipe.bufferSegmentTail]
-                local quotaOk, quotaErr
-                if lastSegment and lastSegment.owner == caller and lastSegment.length > 0 then
-                    quotaOk, quotaErr = QuotaManager.resize(lastSegment.lease, lastSegment.length + take)
-                    if quotaOk then lastSegment.length = lastSegment.length + take end
-                else
-                    local lease
-                    lease, quotaErr = QuotaManager.acquire(caller.quotaState, "pipe_buffer_bytes", take)
-                    quotaOk = lease ~= nil
-                    if quotaOk then
-                        pipe.bufferSegmentTail = pipe.bufferSegmentTail + 1
-                        pipe.bufferSegments[pipe.bufferSegmentTail] = {
-                            owner = caller, length = take, lease = lease,
-                        }
-                    end
-                end
-                if not quotaOk then
-                    local selfReadRefs = (caller and caller.readPipes[pipe]) or 0
-                    if pipe.readers <= selfReadRefs then
-                        return false, "Pipe buffer resource quota exceeded: " .. tostring(quotaErr)
-                    end
-                    coroutine.yield("__pipe_write__", pipe)
-                else
-                    pipe.data = pipe.data .. str:sub(pos, pos + take - 1)
-                    pipe.bufferedBytes = pipe.bufferedBytes + take
-                    pos = pos + take
-                    wakePipeWaiters(pipe)
-                end
-            else
-                -- Backpressure sigur: cedam catre cititor doar daca exista un cititor extern (evita self-deadlock)
-                local selfReadRefs = (caller and caller.readPipes[pipe]) or 0
-                if pipe.readers <= selfReadRefs then
-                    return false, "Pipe buffer full (" .. PIPE_MAX_BYTES .. "B limit)"
-                end
-                coroutine.yield("__pipe_write__", pipe)
-            end
-        end
-        return true
-    end
-
-    local writer = {
-        write = function(str) return appendData(tostring(str)) end,
-        writeLine = function(str) return appendData(tostring(str or "") .. "\n") end,
-        close = function()
-            closePipeWriteRef(pipe, currentProc or ownerProc)
-            return true
-        end,
-        isClosed = function() return pipe.closed or pipe.broken end,
-    }
-
-    local reader = {
-        readLine = function(timeout)
-            local caller = currentProc or ownerProc
-            local tid = timeout and startTrackedTimer(caller, timeout) or nil
-            while true do
-                local nl = pipe.data:find("\n", pipe.readPos, true)
-                if nl then
-                    if tid then releaseTrackedTimer(caller, tid, "timer cancelled") end
-                    local consumed = nl + 1 - pipe.readPos
-                    local line = pipe.data:sub(pipe.readPos, nl - 1):gsub("\r$", "")
-                    pipe.readPos = nl + 1
-                    releasePipeBytes(pipe, consumed)
-                    compactPipe(pipe)
-                    wakePipeWriteWaiters(pipe)
-                    return line
-                end
-                if pipe.closed or pipe.broken then
-                    if tid then releaseTrackedTimer(caller, tid, "timer cancelled") end
-                    if not pipe.broken and pipeAvailable(pipe) > 0 then
-                        local consumed = pipeAvailable(pipe)
-                        local rem = pipe.data:sub(pipe.readPos):gsub("\r$", "")
-                        pipe.data = ""
-                        pipe.readPos = 1
-                        releasePipeBytes(pipe, consumed)
-                        wakePipeWriteWaiters(pipe)
-                        return rem
-                    end
-                    return nil
-                end
-                local ev, p1 = coroutine.yield(tid and "__pipe_or_timer__" or "__pipe__", pipe)
-                if tid and ev == "timer" and p1 == tid then
-                    releaseTrackedTimer(caller, tid, "timer fired")
-                    return nil, "timeout"
-                end
-            end
-        end,
-        readAll = function()
-            local chunks = {}
-            while true do
-                if pipeAvailable(pipe) > 0 then
-                    local consumed = pipeAvailable(pipe)
-                    chunks[#chunks + 1] = pipe.data:sub(pipe.readPos)
-                    pipe.data = ""
-                    pipe.readPos = 1
-                    releasePipeBytes(pipe, consumed)
-                    wakePipeWriteWaiters(pipe)
-                end
-                if pipe.closed or pipe.broken then
-                    return table.concat(chunks)
-                end
-                coroutine.yield("__pipe__", pipe)
-            end
-        end,
-        close = function()
-            closePipeReadRef(pipe, currentProc or ownerProc)
-            return true
-        end,
-        isClosed = function() return (pipe.closed and pipeAvailable(pipe) == 0) or pipe.broken end,
-    }
-
-    PIPES.writerMap[writer] = pipe
-    PIPES.readerMap[reader] = pipe
-    return reader, writer, pipe
-end
-
--- =========================================================================
--- 8. Curatare Proces & Semnale POSIX (Protectie Completa PID 1)
--- =========================================================================
-local function recordExit(p, ok, exitCode, err)
-    local cleanup = p.resourceCleanup or {}
-    local cleanupKinds = {}
-    for kind, count in pairs(cleanup.byKind or {}) do
-        cleanupKinds[kind] = count
-    end
-    local rec = {
-        pid = p.pid, ppid = p.ppid, name = p.name,
-        ok = ok, code = exitCode, err = err, time = uptime(),
-        resourceCleanup = {
-            attempted = cleanup.attempted or 0,
-            released = cleanup.released or 0,
-            failed = cleanup.failed or 0,
-            remaining = cleanup.remaining or 0,
-            byKind = cleanupKinds,
-            quotaBefore = shallowCopy(cleanup.quotaBefore or {}),
-            quotaRemaining = shallowCopy(cleanup.quotaRemaining or {}),
-            quotaLeasesRemaining = cleanup.quotaLeasesRemaining or 0,
-        },
-    }
-    SCHED.exitHistory[p.pid] = rec
-    SCHED.exitOrder[#SCHED.exitOrder + 1] = p.pid
-    while #SCHED.exitOrder > ZOMBIE_MAX do
-        local oldPid = table.remove(SCHED.exitOrder, 1)
-        SCHED.exitHistory[oldPid] = nil
-    end
-end
-
-local function cleanupProcess(p, ok, err, exitCode)
-    if p.state == "dead" then return end
-    p.state = "dead"
-    exitCode = exitCode or (ok and 0 or 1)
-    p.exitOk = ok
-    p.exitCode = exitCode
-    p.exitErr = err
-    ReadyQueue.cancel(p.pid)
-    p.readyQueued = false
-    p.readySince = nil
-    p.pendingWakeups = {}
-    p.queuedInternal = {}
-
-    for i = #p.mailbox, 1, -1 do ipcRemoveMailbox(p, i) end
-    p.mailbox = {}
-
-    local resourcesBeforeCleanup = ResourceManager.snapshot(p.resources)
-    local quotaBeforeCleanup = QuotaManager.snapshot(p.quotaState)
-    local releasedResources, failedResources, failedResourcesByKind =
-        ResourceManager.releaseAll(p.resources, "process exit")
-    local resourcesAfterCleanup = ResourceManager.counts(p.resources)
-    p.resourceCleanup = {
-        attempted = resourcesBeforeCleanup.total,
-        released = releasedResources,
-        failed = failedResources,
-        orphaned = failedResources,
-        remaining = resourcesAfterCleanup.total,
-        byKind = resourcesBeforeCleanup.byKind,
-        quotaBefore = quotaBeforeCleanup.usage,
-        quotaRemaining = QuotaManager.snapshot(p.quotaState).usage,
-    }
-    if failedResources > 0 then
-        klog("WARN", "RESOURCE", string.format(
-            "PID %d (%s): released %d resources, %d cleanup failures",
-            p.pid, p.name, releasedResources, failedResources))
-    end
-
-    if p.waitingPipe then
-        p.waitingPipe.waiters[p.pid] = nil
-        p.waitingPipe = nil
-    end
-
-    if p.waitingPipeWrite then
-        p.waitingPipeWrite.writeWaiters[p.pid] = nil
-        p.waitingPipeWrite = nil
-    end
-
-    if p.waitingLock then
-        local waitingName = p.waitingLock
-        local lk = LOCKS.table[waitingName]
-        if lk then
-            for i = #lk.waiters, 1, -1 do
-                if lk.waiters[i] == p.pid then
-                    table.remove(lk.waiters, i)
-                    break
-                end
-            end
-            if lk.owner == nil and #lk.waiters == 0 then
-                LOCKS.table[waitingName] = nil
-            end
-        end
-        p.waitingLock = nil
-        if p.waitingLockLease then
-            QuotaManager.release(p.waitingLockLease)
-            p.waitingLockLease = nil
-        end
-    end
-
-    for topic, lease in pairs(p.subs) do
-        if IPC.subs[topic] then
-            IPC.subs[topic][p.pid] = nil
-            if next(IPC.subs[topic]) == nil then IPC.subs[topic] = nil end
-        end
-        if lease then QuotaManager.release(lease) end
-    end
-    p.subs = {}
-
-    for reqId, req in pairs(IPC.pendingRpc) do
-        if req.from == p.pid or req.to == p.pid then
-            if req.to == p.pid and req.from ~= p.pid and SCHED.procs[req.from] then
-                ipcDeliver(req.from, 0, "__rpc_res__", {
-                    id = reqId, ok = false, result = "RPC target process exited",
-                })
-            end
-            if req.quotaLease then QuotaManager.release(req.quotaLease) end
-            IPC.pendingRpc[reqId] = nil
-        end
-    end
-
-    local heldLocks = {}
-    for lkName in pairs(p.locks) do heldLocks[#heldLocks + 1] = lkName end
-    for i = 1, #heldLocks do releaseLockInternal(heldLocks[i], p.pid) end
-
-    for devName, owner in pairs(HAL.claims) do
-        if owner == p.pid then
-            HAL.claims[devName] = nil
-            klog("INFO", "HAL", "Auto-released claim on " .. devName .. " (PID " .. p.pid .. ")")
-            ipcPublish(0, "hal.released", { name = devName, owner = p.pid, reason = "process_exit" })
-        end
-    end
-
-    local ownedWrite = {}
-    for pipe, refs in pairs(p.writePipes) do ownedWrite[#ownedWrite + 1] = { pipe = pipe, refs = refs } end
-    for i = 1, #ownedWrite do
-        for _ = 1, ownedWrite[i].refs do closePipeWriteRef(ownedWrite[i].pipe, p) end
-    end
-
-    local ownedRead = {}
-    for pipe, refs in pairs(p.readPipes) do ownedRead[#ownedRead + 1] = { pipe = pipe, refs = refs } end
-    for i = 1, #ownedRead do
-        for _ = 1, ownedRead[i].refs do closePipeReadRef(ownedRead[i].pipe, p) end
-    end
-
-    for svcName, entry in pairs(IPC.registry) do
-        if entry.owner == p.pid then
-            IPC.registry[svcName] = nil
-            if entry.quotaLease then QuotaManager.release(entry.quotaLease) end
-        end
-    end
-
-    -- Most local quota leases correspond to process-scoped resources and
-    -- should be empty after the normal cleanup paths. Buffered pipe segments
-    -- are preserved until their remaining bytes are consumed by readers.
-    QuotaManager.releaseAllLocal(p.quotaState,
-        quotaKindsForFailedResources(failedResourcesByKind))
-    local quotaRemaining = QuotaManager.snapshot(p.quotaState)
-    if quotaRemaining.totalLeases > 0 then
-        klog("WARN", "QUOTA", string.format(
-            "PID %d retains %d deferred quota lease(s) after exit (pipe bytes may remain)",
-            p.pid, quotaRemaining.totalLeases))
-    end
-    p.resourceCleanup.quotaRemaining = quotaRemaining.usage
-    p.resourceCleanup.quotaLeasesRemaining = quotaRemaining.totalLeases
-
-    if p.parentQuotaResourceId and p.parentQuotaRegistry then
-        ResourceManager.release(p.parentQuotaRegistry, p.parentQuotaResourceId, "child process exit")
-        p.parentQuotaResourceId = nil
-    end
-
-    if p.waitingOnPid and SCHED.waiters[p.waitingOnPid] then
-        SCHED.waiters[p.waitingOnPid][p.pid] = nil
-        p.waitingOnPid = nil
-    end
-
-    if not ok then
-        klog("ERROR", "PROC", string.format("PID %d (%s) exited (%d): %s", p.pid, p.name, exitCode, tostring(err)))
-    else
-        klog("INFO", "PROC", string.format("PID %d (%s) exited (%d)", p.pid, p.name, exitCode))
-    end
-
-    recordExit(p, ok, exitCode, err)
-
-    local wset = SCHED.waiters[p.pid]
-    if wset then
-        for waiterPid in pairs(wset) do enqueueInternal("__wait__", waiterPid) end
-        SCHED.waiters[p.pid] = nil
-    end
-
-    ipcPublish(0, "proc.exit", {
-        pid = p.pid, ppid = p.ppid, name = p.name,
-        ok = ok, code = exitCode, err = err,
-    })
-
-    SCHED.procs[p.pid] = nil
-    p.entryWrapper = nil
-    for i = #SCHED.procOrder, 1, -1 do
-        if SCHED.procOrder[i] == p.pid then
-            table.remove(SCHED.procOrder, i)
-            break
-        end
-    end
-end
-
-local function deliverSignal(target, sig, fromPid)
-    if not target or target.state == "dead" then return false, "No such PID" end
-    -- PID 1 nu poate fi oprit sau terminat prin semnale din user-space
-    if target.pid == 1 and sig ~= SIGNALS.SIGCONT then
-        return false, "Cannot signal PID 1"
-    end
-
-    local sigName = SIGNAL_NAMES[sig] or ("SIG" .. tostring(sig))
-
-    if sig == SIGNALS.SIGKILL then
-        if target == currentProc then
-            coroutine.yield("__k_exit__", 128 + sig, "Killed (" .. sigName .. ")")
-        end
-        cleanupProcess(target, false, "Killed (" .. sigName .. ")", 128 + sig)
-        return true
-    elseif sig == SIGNALS.SIGSTOP then
-        if target.state ~= "stopped" then
-            target.prevState = (target.state == "running") and "waiting" or target.state
-            target.state = "stopped"
-            klog("INFO", "SIG", string.format("PID %d (%s) stopped by PID %d", target.pid, target.name, fromPid))
-            if target == currentProc then
-                coroutine.yield("__sigstop__")
-            end
-        end
-        return true
-    elseif sig == SIGNALS.SIGCONT then
-        if target.state == "stopped" then
-            target.state = target.prevState or "waiting"
-            target.prevState = nil
-            klog("INFO", "SIG", string.format("PID %d (%s) resumed by PID %d", target.pid, target.name, fromPid))
-
-            if target.state == "ready" then
-                enqueueInternal("__spawn__", target.pid)
-            else
-                if target.filter == "__sigstop__" then
-                    enqueueInternal("__sigstop__", target.pid)
-                end
-                if #target.mailbox > 0 then
-                    enqueueInternal("__ipc__", target.pid)
-                end
-                if target.waitingOnPid and (SCHED.exitHistory[target.waitingOnPid] or not SCHED.procs[target.waitingOnPid]) then
-                    enqueueInternal("__wait__", target.pid)
-                end
-                if target.waitingPipe then
-                    local pipe = target.waitingPipe
-                    if pipeAvailable(pipe) > 0 or pipe.closed or pipe.broken then
-                        enqueueInternal("__pipe__", target.pid)
-                    end
-                end
-                if target.waitingPipeWrite then
-                    local pipe = target.waitingPipeWrite
-                    if pipeAvailable(pipe) < PIPE_MAX_BYTES or pipe.closed or pipe.broken then
-                        enqueueInternal("__pipe_write__", target.pid)
-                    end
-                end
-                if target.waitingLock then
-                    local lkName = target.waitingLock
-                    local lk = LOCKS.table[lkName]
-                    if lk and lk.owner == nil then
-                        local waiterIndex = nil
-                        for i = 1, #lk.waiters do
-                            if lk.waiters[i] == target.pid then
-                                waiterIndex = i
-                                break
-                            end
-                        end
-                        local waiterLease = target.waitingLockLease
-                        if waiterIndex and waiterLease and waiterLease.active then
-                            table.remove(lk.waiters, waiterIndex)
-                            lk.owner = target.pid
-                            lk.ownerLease = waiterLease
-                            target.locks[lkName] = waiterLease
-                            target.waitingLock = nil
-                            target.waitingLockLease = nil
-                            enqueueInternal("__lock__", target.pid)
-                        elseif waiterIndex then
-                            table.remove(lk.waiters, waiterIndex)
-                            target.waitingLock = nil
-                            target.waitingLockLease = nil
-                            klog("WARN", "LOCK", string.format(
-                                "Cannot resume PID %d on '%s': lock quota lease is missing",
-                                target.pid, lkName))
-                        end
-                    end
-                end
-                -- Timers continue while stopped; re-queue expired timers only
-                -- once the resumed process is waiting for timer events again.
-                queueExpiredProcessTimers(target)
-            end
-        end
-        return true
-    elseif sig == SIGNALS.SIGINT or sig == SIGNALS.SIGTERM then
-        if target.traps[sig] then
-            ipcDeliver(target.pid, fromPid, "proc.signal", { signal = sig, name = sigName, from = fromPid })
-            return true
-        else
-            if target == currentProc then
-                coroutine.yield("__k_exit__", 128 + sig, "Terminated by " .. sigName)
-            end
-            cleanupProcess(target, false, "Terminated by " .. sigName, 128 + sig)
-            return true
-        end
-    end
-
-    return false, "Unsupported signal: " .. tostring(sig)
-end
-
--- =========================================================================
--- 9. Executie Corutina (Hardened Ring 0 + CPU Accounting + Watchdog)
--- =========================================================================
-local function resumeProcess(p, ...)
-    if not p or p.state == "dead" or p.state == "stopped" then return end
-
-    if p.readySince then
-        local waitMs = math.max(0, (uptime() - p.readySince) * 1000)
-        p.lastReadyWaitMs = waitMs
-        p.totalReadyWaitMs = (p.totalReadyWaitMs or 0) + waitMs
-        if waitMs > (p.maxReadyWaitMs or 0) then p.maxReadyWaitMs = waitMs end
-        SCHED.totalReadyWaitMs = SCHED.totalReadyWaitMs + waitMs
-        if waitMs > SCHED.maxReadyWaitMs then SCHED.maxReadyWaitMs = waitMs end
-        p.readySince = nil
-    end
-
-    -- Curatare automata a oricarui pipe waiter din ciclul anterior (previne leak-uri la timeout)
-    if p.waitingPipe then
-        p.waitingPipe.waiters[p.pid] = nil
-        p.waitingPipe = nil
-    end
-    if p.waitingPipeWrite then
-        p.waitingPipeWrite.writeWaiters[p.pid] = nil
-        p.waitingPipeWrite = nil
-    end
-
-    p.state = "running"
-
-    local prevProc = currentProc
-    currentProc = p
-    local t0 = uptime()
-    local ok, res, extra, extra2 = coroutine.resume(p.co, ...)
-    local dt = MonotonicClock.elapsedMs(t0) or 0
-    currentProc = prevProc
-
-    p.cpuMs = p.cpuMs + dt
-    p.resumes = p.resumes + 1
-    p.lastSliceMs = dt
-    if dt > p.maxSliceMs then p.maxSliceMs = dt end
-    SCHED.totalResumes = SCHED.totalResumes + 1
-    SCHED.totalCpuMs = SCHED.totalCpuMs + dt
-
-    if dt >= WATCHDOG_MS then
-        local now = uptime()
-        if (now - p.lastHogTime) > WATCHDOG_WINDOW then
-            p.hogWarnings = 1
-        else
-            p.hogWarnings = p.hogWarnings + 1
-        end
-        p.lastHogTime = now
-        klog("WARN", "WATCH", string.format("PID %d (%s) slice=%dms (warn #%d)",
-            p.pid, p.name, dt, p.hogWarnings))
-        if p.priority == PRIORITY.NORMAL and p.hogWarnings >= 3 then
-            p.priority = PRIORITY.IDLE
-            klog("WARN", "SCHED", string.format("Demoted PID %d (%s) to IDLE", p.pid, p.name))
-        end
-    end
-
-    if not ok then
-        cleanupProcess(p, false, res, 1)
-    elseif res == "__k_exit__" then
-        local code = tonumber(extra) or 0
-        local reason = (type(extra2) == "string") and extra2 or (code == 0 and nil or ("exit " .. code))
-        cleanupProcess(p, code == 0, reason, code)
-    elseif coroutine.status(p.co) == "dead" then
-        local code = (type(res) == "number") and res or 0
-        cleanupProcess(p, code == 0, nil, code)
-    else
-        local wasStopped = (p.state == "stopped")
-        if not wasStopped then
-            p.state = "waiting"
-        end
-        p.filter = nil
-        p.filterSet = nil
-
-        if res == TIME_SLICE_TOKEN then
-            p.filter = "__timeslice__"
-            enqueueInternal("__timeslice__", p.pid)
-        elseif res == "__pipe__" or res == "__pipe_or_timer__" then
-            -- Validam strict ca `extra` este un pipe autentic al kernel-ului (anti-forgery)
-            if type(extra) == "table" and PIPES.valid[extra] then
-                extra.waiters[p.pid] = true
-                p.waitingPipe = extra
-                p.filter = res
-            else
-                cleanupProcess(p, false, "Security violation: forged pipe yield", 1)
-                return
-            end
-        elseif res == "__pipe_write__" then
-            if type(extra) == "table" and PIPES.valid[extra] then
-                extra.writeWaiters[p.pid] = true
-                p.waitingPipeWrite = extra
-                p.filter = res
-            else
-                cleanupProcess(p, false, "Security violation: forged pipe yield", 1)
-                return
-            end
-        elseif type(res) == "table" then
-            -- Folosim next() (raw) ca sa nu declansam __pairs in Ring 0 + limita de 64 intrari
-            local set = {}
-            local k, v = next(res)
-            local count = 0
-            while k ~= nil and count < 64 do
-                if type(k) == "number" and type(v) == "string" then
-                    set[v] = true
-                elseif type(k) == "string" and v == true then
-                    set[k] = true
-                end
-                count = count + 1
-                k, v = next(res, k)
-            end
-            p.filterSet = set
-        elseif type(res) == "string" or res == nil then
-            p.filter = res
-        else
-            cleanupProcess(p, false, "Invalid yield filter type: " .. type(res), 1)
-        end
-        if p.state == "waiting" then queueExpiredProcessTimers(p) end
-    end
-end
-
--- =========================================================================
--- 10. Loader Librarii Partajate (/lib) cu Cache Read-Only
--- =========================================================================
 local function loadSharedLib(name)
     if type(name) ~= "string" or name:find("%.%.") then
         return nil, "Invalid library name"
@@ -2060,10 +1043,10 @@ local function loadSharedLib(name)
     local target = vfs.exists(p1) and p1 or (vfs.exists(p2) and p2 or nil)
     if not target then return nil, "Library not found: " .. name end
 
-    local h, err = vfs.open(target, "r")
+    local h, err = vfs.open(target, "rb")
     if not h then return nil, "Cannot open " .. target .. ": " .. tostring(err) end
-    local src = h.readAll()
-    h.close()
+    local src, readErr = readHandleSource(h, target, MAX_SHARED_LIBRARY_SOURCE_BYTES)
+    if not src then return nil, readErr end
 
     local libEnv = {
         _VERSION = luaBase._VERSION,
@@ -2105,1087 +1088,155 @@ local function loadSharedLib(name)
     return frozen
 end
 
--- =========================================================================
--- 11. Syscall Builder per Proces
--- =========================================================================
 local spawnProcess
 local collectIpcDiagnostics
 local collectSystemMetrics
+local collectResourceAudit
 
-local function buildSyscallAPI(proc)
-    local function hasCap(cap)
-        return CapabilityPolicy.has(proc.caps, cap)
-    end
-    local function requireCap(cap)
-        if not hasCap(cap) then
-            error("Permission denied: missing capability '" .. cap .. "'", 3)
-        end
-    end
-    local function hasHalCapForDevice(devName)
-        if hasCap("hw") then return true end
-        local dev = HAL.devices[devName]
-        if dev then
-            if dev.category == "display" and hasCap("display") then return true end
-            if (dev.category == "modem_wireless" or dev.category == "modem_wired") and hasCap("net") then return true end
-        end
-        return false
-    end
-
-    local sys = {}
-    sys.version  = KERNEL_VERSION
-    sys.keys     = readonlyView(KEYS)
-    sys.signals  = readonlyView(SIGNALS)
-    sys.priority = readonlyView(PRIORITY)
-
-    sys.time = {
+local buildSyscallAPI
+do
+    local SyscallProcFactory = loadKernelComponent("/boot/kernel/syscall_proc.lua")
+    local buildProcSyscall = SyscallProcFactory({
+        CapabilityPolicy = CapabilityPolicy,
+        PRIORITY = PRIORITY,
+        PRIORITY_NAMES = PRIORITY_NAMES,
+        ProcessCatalog = ProcessCatalog,
+        QuotaManager = QuotaManager,
+        ReadyQueue = ReadyQueue,
+        ResourceManager = ResourceManager,
+        SIGNALS = SIGNALS,
+        deliverSignal = deliverSignal,
+        getCurrentProc = function() return currentProc end,
+        getVFS = function() return vfs end,
+        klog = klog,
+        releaseTrackedTimer = releaseTrackedTimer,
+        shallowCopy = shallowCopy,
+        spawnProcess = function(...) return spawnProcess(...) end,
+        startTrackedTimer = startTrackedTimer,
+        TimeoutPolicy = TimeoutPolicy,
+        TimerManager = TimerManager,
         uptime = uptime,
-        monotonic = uptime,
-        epoch  = function(arg) return host.os.epoch(arg or "utc") end,
-        clock  = host.os.clock,
-        date   = host.os.date,
-        diagnostics = MonotonicClock.diagnostics,
-    }
+    })
 
-    sys.log = {
-        info = function(tag, msg) klog("INFO", tag or proc.name, msg) end,
-        warn = function(tag, msg) klog("WARN", tag or proc.name, msg) end,
-        err  = function(tag, msg) klog("ERROR", tag or proc.name, msg) end,
-        read = function()
-            requireCap("log_read")
-            return shallowCopy(klogBuf)
-        end,
-    }
+    local SyscallIoFactory = loadKernelComponent("/boot/kernel/syscall_io.lua")
+    local buildIoSyscall = SyscallIoFactory({
+        PIPES = PIPES,
+        TIME_SLICE_TOKEN = TIME_SLICE_TOKEN,
+        StreamLimitPolicy = StreamLimitPolicy,
+        WATCHDOG_CRITICAL_SOURCES = WATCHDOG_CRITICAL_SOURCES,
+        WatchdogPolicy = WatchdogPolicy,
+        closePipeReadRef = closePipeReadRef,
+        closePipeWriteRef = closePipeWriteRef,
+        createPipe = createPipe,
+        getCurrentProc = function() return currentProc end,
+        klog = klog,
+        watchdogGetInfo = watchdogGetInfo,
+    })
 
-    sys.proc = {
-        self = function()
-            return {
-                pid = proc.pid, ppid = proc.ppid, name = proc.name,
-                serviceName = proc.serviceName,
-                cwd = proc.cwd, tty = proc.tty, priority = proc.priority,
-            }
-        end,
-        watchdogMode = function()
-            return proc.watchdogHooked and "instruction-hook" or "cooperative-only"
-        end,
-        resourceStats = function()
-            return ResourceManager.snapshot(proc.resources)
-        end,
-        quotaStats = function()
-            return QuotaManager.snapshot(proc.quotaState)
-        end,
-        currentPid = function()
-            return currentProc and currentProc.pid or proc.pid
-        end,
-        currentTty = function()
-            return currentProc and currentProc.tty or proc.tty
-        end,
-        isAlive = function(targetPid)
-            local target = SCHED.procs[targetPid]
-            return target ~= nil and target.state ~= "dead"
-        end,
-        -- Reveal only whether the active caller owns a direct child. This is
-        -- intentionally narrower than proc.list() and is used by TTY
-        -- foreground hand-off without granting process-table inspection.
-        isDirectChild = function(targetPid, ttyId)
-            local caller = currentProc
-            if not caller then return false, "No active process context" end
-            if type(targetPid) ~= "number" or targetPid % 1 ~= 0 or targetPid < 1 then
-                return false, "Invalid child PID"
-            end
-            if type(ttyId) ~= "number" or ttyId % 1 ~= 0 or ttyId < 1 or ttyId > 4 then
-                return false, "Invalid TTY id"
-            end
-            if caller.tty ~= ttyId then
-                return false, "Child TTY does not match caller TTY"
-            end
-            local target = SCHED.procs[targetPid]
-            if not target then return false end
-            return target.ppid == caller.pid and target.tty == ttyId
-        end,
-        hasCap = function(targetPid, cap)
-            local target = SCHED.procs[targetPid]
-            if not target then return false end
-            if not (hasCap("root") or target.pid == proc.pid) then
-                return false, "Permission denied"
-            end
-            return CapabilityPolicy.has(target.caps, cap)
-        end,
-        getCwd = function() return proc.cwd end,
-        setCwd = function(path)
-            local resolved = vfs.resolve(path, proc.cwd)
-            if not vfs.isDir(resolved) then return false, "Not a directory: " .. resolved end
-            proc.cwd = resolved
-            return true, resolved
-        end,
-        exit = function(code)
-            coroutine.yield("__k_exit__", tonumber(code) or 0)
-        end,
-        trap = function(sig, enabled)
-            if sig == SIGNALS.SIGKILL or sig == SIGNALS.SIGSTOP then
-                return false, "Signal cannot be trapped"
-            end
-            proc.traps[sig] = enabled and true or nil
-            return true
-        end,
-        signal = function(targetPid, sig)
-            local target = SCHED.procs[targetPid]
-            if not target then return false, "No such PID" end
-            if not (hasCap("signal") or target.ppid == proc.pid or target.pid == proc.pid) then
-                return false, "Permission denied"
-            end
-            return deliverSignal(target, sig, proc.pid)
-        end,
-        kill = function(targetPid, sig)
-            local target = SCHED.procs[targetPid]
-            if not target then return false, "No such PID" end
-            if not (hasCap("signal") or target.ppid == proc.pid or target.pid == proc.pid) then
-                return false, "Permission denied"
-            end
-            return deliverSignal(target, sig or SIGNALS.SIGKILL, proc.pid)
-        end,
-        setPriority = function(targetPid, prio)
-            local target = SCHED.procs[targetPid]
-            if not target then return false, "No such PID" end
-            if not (hasCap("root") or target.pid == proc.pid or target.ppid == proc.pid) then
-                return false, "Permission denied"
-            end
-            if prio ~= PRIORITY.REALTIME and prio ~= PRIORITY.NORMAL and prio ~= PRIORITY.IDLE then
-                return false, "Invalid priority"
-            end
-            if prio == PRIORITY.REALTIME and not hasCap("root") then
-                return false, "REALTIME requires root capability"
-            end
-            target.priority = prio
-            if target.readyQueued then
-                local moved, moveErr = ReadyQueue.reprioritize(target.pid, prio)
-                if not moved then
-                    klog("WARN", "SCHED", string.format(
-                        "Could not reprioritize queued PID %d: %s", target.pid, tostring(moveErr)))
-                end
-            end
-            return true
-        end,
-        wait = function(targetPid, timeout)
-            if type(targetPid) ~= "number" or targetPid < 1 or targetPid % 1 ~= 0 then
-                return nil, nil, "Invalid PID"
-            end
-            local initialRecord = SCHED.exitHistory[targetPid]
-            local initialTarget = SCHED.procs[targetPid]
-            if not initialRecord and not initialTarget then
-                return nil, nil, "No such PID"
-            end
-            local ownerPid = initialRecord and initialRecord.ppid
-                or (initialTarget and initialTarget.ppid)
-            if ownerPid ~= proc.pid and not hasCap("proc_inspect") then
-                return nil, nil, "Permission denied"
-            end
+    local SyscallIpcFactory = loadKernelComponent("/boot/kernel/syscall_ipc.lua")
+    local buildIpcSyscall = SyscallIpcFactory({
+        IPCManager = IPCManager,
+        RegistryManager = RegistryManager,
+        IpcUtils = IpcUtils,
+        QuotaManager = QuotaManager,
+        ProcessCatalog = ProcessCatalog,
+        isReservedIpcTopic = isReservedIpcTopic,
+        klog = klog,
+        TimerManager = TimerManager,
+        TimeoutPolicy = TimeoutPolicy,
+        collectIpcDiagnostics = function(...) return collectIpcDiagnostics(...) end,
+    })
 
-            local function copyCleanupSummary(summary)
-                if type(summary) ~= "table" then return nil end
-                local byKind = {}
-                for kind, count in pairs(summary.byKind or {}) do byKind[kind] = count end
-                return {
-                    attempted = summary.attempted or 0,
-                    released = summary.released or 0,
-                    failed = summary.failed or 0,
-                    remaining = summary.remaining or 0,
-                    byKind = byKind,
-                    quotaBefore = shallowCopy(summary.quotaBefore or {}),
-                    quotaRemaining = shallowCopy(summary.quotaRemaining or {}),
-                    quotaLeasesRemaining = summary.quotaLeasesRemaining or 0,
-                }
-            end
-            local rec = SCHED.exitHistory[targetPid]
-            if rec then return rec.ok, rec.code, rec.err, copyCleanupSummary(rec.resourceCleanup) end
-            if not SCHED.procs[targetPid] then return nil, nil, "No such PID" end
+    local SyscallLockFactory = loadKernelComponent("/boot/kernel/syscall_lock.lua")
+    local buildLockSyscall = SyscallLockFactory({
+        LockManager = LockManager,
+    })
 
-            SCHED.waiters[targetPid] = SCHED.waiters[targetPid] or {}
-            SCHED.waiters[targetPid][proc.pid] = true
-            proc.waitingOnPid = targetPid
+    local SyscallLibFactory = loadKernelComponent("/boot/kernel/syscall_lib.lua")
+    local buildLibSyscall = SyscallLibFactory({
+        LIBS = LIBS,
+        loadSharedLib = loadSharedLib,
+    })
 
-            local tid = timeout and startTrackedTimer(proc, timeout) or nil
-            while true do
-                local ev, p1 = coroutine.yield(tid and "__wait_or_timer__" or "__wait__")
-                local done = SCHED.exitHistory[targetPid]
-                if done then
-                    if tid then releaseTrackedTimer(proc, tid, "timer cancelled") end
-                    proc.waitingOnPid = nil
-                    return done.ok, done.code, done.err, copyCleanupSummary(done.resourceCleanup)
-                end
-                if not SCHED.procs[targetPid] then
-                    if tid then releaseTrackedTimer(proc, tid, "timer cancelled") end
-                    proc.waitingOnPid = nil
-                    return nil, nil, "Process reaped"
-                end
-                if tid and ev == "timer" and p1 == tid then
-                    if SCHED.waiters[targetPid] then SCHED.waiters[targetPid][proc.pid] = nil end
-                    releaseTrackedTimer(proc, tid, "timer fired")
-                    proc.waitingOnPid = nil
-                    return nil, nil, "timeout"
-                end
-            end
-        end,
-        spawn = function(name, target, opts)
-            local parentLimits = QuotaManager.snapshot(proc.quotaState).limits
-            return spawnProcess(name, target, opts, {
-                parent = proc,
-                isRoot = hasCap("root"),
-                parentLimits = parentLimits,
-            })
-        end,
-        list = function()
-            requireCap("proc_inspect")
-            local out = {}
-            for _, pid in ipairs(SCHED.procOrder) do
-                local p = SCHED.procs[pid]
-                if p then
-                    local readyInfo = ReadyQueue.info(p.pid, uptime())
-                    out[#out + 1] = {
-                        pid = p.pid, ppid = p.ppid, name = p.name,
-                        state = p.readyQueued and "ready" or p.state,
-                        readyQueued = p.readyQueued == true,
-                        tty = p.tty, cwd = p.cwd,
-                        priority = p.priority,
-                        prioName = PRIORITY_NAMES[p.priority] or "NORM",
-                        cpuMs = p.cpuMs, resumes = p.resumes,
-                        maxSliceMs = p.maxSliceMs, hogWarnings = p.hogWarnings,
-                        readyWaitMs = readyInfo and (readyInfo.waited * 1000)
-                            or (p.lastReadyWaitMs or 0),
-                        totalReadyWaitMs = p.totalReadyWaitMs or 0,
-                        maxReadyWaitMs = p.maxReadyWaitMs or 0,
-                        effectivePriority = readyInfo and readyInfo.effectivePriority or p.priority,
-                        resourceCount = p.resources and p.resources.count or 0,
-                        resourceTypes = p.resources and ResourceManager.counts(p.resources).byKind or {},
-                        quotaUsage = QuotaManager.snapshot(p.quotaState).usage,
-                        quotaLimits = QuotaManager.snapshot(p.quotaState).limits,
-                    }
-                end
-            end
-            return out
-        end,
-        sleep = function(seconds)
-            local dur = tonumber(seconds) or 0
-            local tid = startTrackedTimer(proc, dur)
-            while true do
-                local ev, id = coroutine.yield("timer")
-                if ev == "timer" and id == tid then
-                    releaseTrackedTimer(proc, tid, "timer fired")
-                    return
-                end
-            end
-        end,
-        yield = function(filter)
-            return coroutine.yield(filter)
-        end,
-    }
+    local SyscallRegistryFactory = loadKernelComponent("/boot/kernel/syscall_registry.lua")
+    local buildRegistrySyscall = SyscallRegistryFactory({
+        RegistryManager = RegistryManager,
+        ipcPublish = ipcPublish,
+    })
 
-    sys.io = {
-        pipe = function()
-            local r, w, pipeOrErr = createPipe(proc)
-            if not r then return nil, w end
-            return r, w
+    local SyscallFsFactory = loadKernelComponent("/boot/kernel/syscall_fs.lua")
+    local buildFsSyscall = SyscallFsFactory({
+        getVFS = function() return vfs end,
+        isProtectedSystemPath = isProtectedSystemPath,
+        isReadOnlyMode = isReadOnlyMode,
+        klog = klog,
+        loadSharedLib = loadSharedLib,
+        trackVfsHandle = trackVfsHandle,
+        yieldProcess = function() coroutine.yield(TIME_SLICE_TOKEN) end,
+        isProcessAlive = function(pid)
+            local active = ProcessCatalog.getActive(pid)
+            return active ~= nil and active.state ~= "dead"
         end,
-        readLine = function(timeout)
-            if proc.io.stdin and proc.io.stdin.readLine then
-                return proc.io.stdin.readLine(timeout)
-            end
-            return nil
-        end,
-        readAll = function()
-            if proc.io.stdin and proc.io.stdin.readAll then
-                return proc.io.stdin.readAll()
-            end
-            return ""
-        end,
-        write = function(str, col)
-            if proc.io.stdout and proc.io.stdout.write then
-                return proc.io.stdout.write(tostring(str), col)
-            end
-            return true
-        end,
-        writeLine = function(str, col)
-            if proc.io.stdout and proc.io.stdout.writeLine then
-                return proc.io.stdout.writeLine(tostring(str or ""), col)
-            end
-            return true
-        end,
-        err = function(str)
-            if proc.io.stderr and proc.io.stderr.writeLine then
-                return proc.io.stderr.writeLine(tostring(str or ""), "e")
-            end
-            klog("ERROR", proc.name, str)
-            return true
-        end,
-        closeStdout = function()
-            local w = proc.io.stdout
-            if not w then return end
-            local pipe = PIPES.writerMap[w]
-            if pipe then
-                closePipeWriteRef(pipe, proc)
-            elseif w.close then
-                w.close()
-            end
-        end,
-        closeStdin = function()
-            local r = proc.io.stdin
-            if not r then return end
-            local pipe = PIPES.readerMap[r]
-            if pipe then
-                closePipeReadRef(pipe, proc)
-            elseif r.close then
-                r.close()
-            end
-        end,
-        isTTY = function()
-            return proc.io.stdout and proc.io.stdout.isTTY == true or false
-        end,
-    }
+    })
 
-    sys.ipc = {
-        send = function(targetPid, topic, payload)
-            local topicOk, topicErr = IpcUtils.validateTopic(topic)
-            if not topicOk then return false, topicErr end
-            if isReservedIpcTopic(topic) then
-                return false, "Reserved kernel IPC topic"
-            end
-            return ipcDeliver(targetPid, proc.pid, topic, payload)
-        end,
-        publish = function(topic, payload)
-            local topicOk, topicErr = IpcUtils.validateTopic(topic)
-            if not topicOk then return 0, topicErr end
-            if isReservedIpcTopic(topic) then
-                return 0, "Reserved kernel IPC topic"
-            end
-            return ipcPublish(proc.pid, topic, payload)
-        end,
-        subscribe = function(topic)
-            local topicOk, topicErr = IpcUtils.validateTopic(topic)
-            if not topicOk then return false, topicErr end
-            if proc.subs[topic] then return true end
-            local lease, quotaErr = QuotaManager.acquire(proc.quotaState, "ipc_subscriptions", 1)
-            if not lease then return false, quotaErr end
-            IPC.subs[topic] = IPC.subs[topic] or {}
-            IPC.subs[topic][proc.pid] = true
-            proc.subs[topic] = lease
-            return true
-        end,
-        unsubscribe = function(topic)
-            local lease = proc.subs[topic]
-            if IPC.subs[topic] then
-                IPC.subs[topic][proc.pid] = nil
-                if next(IPC.subs[topic]) == nil then IPC.subs[topic] = nil end
-            end
-            proc.subs[topic] = nil
-            if lease then QuotaManager.release(lease) end
-            return lease ~= nil
-        end,
-        poll = function(topicFilter)
-            if topicFilter ~= nil then
-                local ok, err = IpcUtils.validateTopic(topicFilter)
-                if not ok then return nil, err end
-            end
-            if not topicFilter then
-                return (#proc.mailbox > 0) and ipcRemoveMailbox(proc, 1) or nil
-            end
-            for i = 1, #proc.mailbox do
-                if proc.mailbox[i].topic == topicFilter then
-                    return ipcRemoveMailbox(proc, i)
-                end
-            end
-            return nil
-        end,
-        recv = function(timeout, topicFilter)
-            if topicFilter ~= nil then
-                local ok, err = IpcUtils.validateTopic(topicFilter)
-                if not ok then return nil, err end
-            end
-            local function tryPop()
-                if not topicFilter then
-                    return (#proc.mailbox > 0) and ipcRemoveMailbox(proc, 1) or nil
-                end
-                for i = 1, #proc.mailbox do
-                    if proc.mailbox[i].topic == topicFilter then
-                        return ipcRemoveMailbox(proc, i)
-                    end
-                end
-                return nil
-            end
+    local SyscallHalFactory = loadKernelComponent("/boot/kernel/syscall_hal.lua")
+    local buildHalSyscall = SyscallHalFactory({
+        HAL = HAL,
+        HALDiagnostics = HALDiagnostics,
+        buildReadonlyTurtle = buildReadonlyTurtle,
+        buildDisplayFacade = function() return HalRuntime.buildDisplayFacade(host.term) end,
+        buildRedstoneFacade = function() return HalRuntime.buildRedstoneFacade(host.redstone) end,
+        claimHostEvent = claimHostEvent,
+        host = host,
+        ipcPublish = ipcPublish,
+        klog = klog,
+        releaseHostEvent = releaseHostEvent,
+        readonlyView = readonlyView,
+        shallowCopy = shallowCopy,
+    })
 
-            local existing = tryPop()
-            if existing then return existing end
+    local SyscallMonitorFactory = loadKernelComponent("/boot/kernel/syscall_monitor.lua")
+    local buildMonitorSyscall = SyscallMonitorFactory({
+        collectIpcDiagnostics = function(...) return collectIpcDiagnostics(...) end,
+        collectResourceAudit = function(...) return collectResourceAudit(...) end,
+        collectSystemMetrics = function(...) return collectSystemMetrics(...) end,
+    })
 
-            local tid = timeout and startTrackedTimer(proc, timeout) or nil
-            while true do
-                local ev, p1 = coroutine.yield(tid and "__ipc_or_timer__" or "__ipc__")
-                local msg = tryPop()
-                if msg then
-                    if tid then releaseTrackedTimer(proc, tid, "timer cancelled") end
-                    return msg
-                end
-                if tid and ev == "timer" and p1 == tid then
-                    releaseTrackedTimer(proc, tid, "timer fired")
-                    return nil, "timeout"
-                end
-            end
-        end,
-        call = function(target, method, payload, timeout)
-            if type(method) ~= "string" or method == "" or #method > 128 then
-                return false, "RPC method must be a non-empty string of at most 128 bytes"
-            end
-            local targetPid = target
-            if type(target) == "string" then
-                local entry = IPC.registry[target]
-                if not entry then return false, "Unknown service: " .. target end
-                targetPid = entry.owner
-            end
-            if type(targetPid) ~= "number" or not SCHED.procs[targetPid] then
-                return false, "Target PID not running"
-            end
-
-            local rpcLease, quotaErr = QuotaManager.acquire(proc.quotaState, "pending_rpc", 1)
-            if not rpcLease then return false, quotaErr end
-
-            local reqId = IPC.nextRpcId
-            IPC.nextRpcId = IPC.nextRpcId + 1
-
-            -- Reserve the timeout before request delivery. If timer quota or
-            -- host timer creation fails, the service must not receive an RPC
-            -- which the caller cannot track or time out.
-            local dur = timeout == nil and 5 or tonumber(timeout)
-            if not dur or dur < 0 or dur ~= dur or dur == math.huge or dur == -math.huge then
-                QuotaManager.release(rpcLease)
-                return false, "Invalid RPC timeout"
-            end
-            local timerOk, tid = pcall(startTrackedTimer, proc, dur)
-            if not timerOk then
-                QuotaManager.release(rpcLease)
-                return false, "Cannot start RPC timeout: " .. tostring(tid)
-            end
-
-            IPC.pendingRpc[reqId] = { from = proc.pid, to = targetPid, quotaLease = rpcLease }
-            local delivered, derr = ipcDeliver(targetPid, proc.pid, "__rpc_req__", {
-                id = reqId,
-                method = method,
-                data = payload,
-            })
-            if not delivered then
-                IPC.pendingRpc[reqId] = nil
-                QuotaManager.release(rpcLease)
-                releaseTrackedTimer(proc, tid, "timer cancelled")
-                return false, derr or "RPC delivery failed"
-            end
-
-            while true do
-                for i = 1, #proc.mailbox do
-                    local message = proc.mailbox[i]
-                    if message.topic == "__rpc_res__" and message.payload and message.payload.id == reqId then
-                        local response = ipcRemoveMailbox(proc, i)
-                        releaseTrackedTimer(proc, tid, "timer cancelled")
-                        IPC.pendingRpc[reqId] = nil
-                        QuotaManager.release(rpcLease)
-                        if response.payload.ok then IPC.metrics.rpcCompleted = IPC.metrics.rpcCompleted + 1
-                        else IPC.metrics.rpcFailed = IPC.metrics.rpcFailed + 1 end
-                        return response.payload.ok, response.payload.result
-                    end
-                end
-                local ev, p1 = coroutine.yield("__ipc_or_timer__")
-                if ev == "timer" and p1 == tid then
-                    releaseTrackedTimer(proc, tid, "timer fired")
-                    IPC.pendingRpc[reqId] = nil
-                    QuotaManager.release(rpcLease)
-                    IPC.metrics.rpcTimedOut = IPC.metrics.rpcTimedOut + 1
-                    return false, "RPC timeout"
-                end
-            end
-        end,
-        reply = function(reqMsg, ok, result)
-            if not reqMsg or not reqMsg.payload or not reqMsg.from then return false end
-            local reqId = reqMsg.payload.id
-            local pending = reqId and IPC.pendingRpc[reqId] or nil
-            if not pending or pending.to ~= proc.pid or pending.from ~= reqMsg.from then
-                return false, "Invalid or expired RPC request"
-            end
-            local delivered, deliverErr = ipcDeliver(reqMsg.from, proc.pid, "__rpc_res__", {
-                id = reqId,
-                ok = ok == true,
-                result = result,
-            })
-            if not delivered then return false, deliverErr end
-            IPC.pendingRpc[reqId] = nil
-            QuotaManager.release(pending.quotaLease)
-            -- RPC outcome counters are updated once, when the caller consumes
-            -- the response in sys.ipc.call(), not again at server reply time.
-            return true
-        end,
-        stats = function()
-            requireCap("monitor_read")
-            return collectIpcDiagnostics()
-        end,
-    }
-
-    sys.lock = {
-        acquire = function(name, timeout)
-            if type(name) ~= "string" or #name == 0 then
-                return false, "Invalid lock name: expected a non-empty string"
-            end
-            if #name > 64 then
-                return false, "Invalid lock name: maximum length is 64 bytes"
-            end
-            if name:find("%c") then
-                return false, "Invalid lock name: control characters are not allowed"
-            end
-
-            local duration = nil
-            if timeout then
-                duration = tonumber(timeout)
-                if not duration or duration < 0 or duration ~= duration
-                    or duration == math.huge or duration == -math.huge then
-                    return false, "Invalid lock timeout"
-                end
-            end
-
-            local lk = LOCKS.table[name]
-            if lk and lk.owner == proc.pid then
-                return false, "Lock already held by self"
-            end
-
-            local quotaLease, quotaErr = QuotaManager.acquire(proc.quotaState, "locks", 1)
-            if not quotaLease then return false, quotaErr or "Lock quota exceeded" end
-
-            if not lk then
-                LOCKS.table[name] = {
-                    owner = proc.pid,
-                    ownerLease = quotaLease,
-                    waiters = {},
-                }
-                proc.locks[name] = quotaLease
-                return true
-            end
-            if lk.owner == nil then
-                lk.owner = proc.pid
-                lk.ownerLease = quotaLease
-                proc.locks[name] = quotaLease
-                return true
-            end
-
-            local tid = nil
-            if duration ~= nil then
-                local timerOk, timerResult = pcall(startTrackedTimer, proc, duration)
-                if not timerOk then
-                    QuotaManager.release(quotaLease)
-                    return false, "Cannot start lock timeout: " .. tostring(timerResult)
-                end
-                tid = timerResult
-            end
-
-            lk.waiters[#lk.waiters + 1] = proc.pid
-            proc.waitingLock = name
-            proc.waitingLockLease = quotaLease
-            while true do
-                local ev, p1 = coroutine.yield(tid and "__lock_or_timer__" or "__lock__")
-                local cur = LOCKS.table[name]
-                if cur and cur.owner == proc.pid then
-                    if tid then releaseTrackedTimer(proc, tid, "timer cancelled") end
-                    proc.waitingLock = nil
-                    proc.waitingLockLease = nil
-                    return true
-                end
-                if tid and ev == "timer" and p1 == tid then
-                    if cur then
-                        for i = #cur.waiters, 1, -1 do
-                            if cur.waiters[i] == proc.pid then
-                                table.remove(cur.waiters, i)
-                                break
-                            end
-                        end
-                        if cur.owner == nil and #cur.waiters == 0 then
-                            LOCKS.table[name] = nil
-                        end
-                    end
-                    releaseTrackedTimer(proc, tid, "timer fired")
-                    proc.waitingLock = nil
-                    if proc.waitingLockLease then
-                        QuotaManager.release(proc.waitingLockLease)
-                        proc.waitingLockLease = nil
-                    end
-                    return false, "timeout"
-                end
-            end
-        end,
-        release = function(name)
-            if type(name) ~= "string" or #name == 0 or #name > 64 or name:find("%c") then
-                return false, "Invalid lock name"
-            end
-            return releaseLockInternal(name, proc.pid)
-        end,
-        list = function()
-            local out = {}
-            for name, lk in pairs(LOCKS.table) do
-                out[#out + 1] = { name = name, owner = lk.owner, waiting = #lk.waiters }
-            end
-            table.sort(out, function(a, b) return a.name < b.name end)
-            return out
-        end,
-    }
-
-    sys.lib = {
-        require = function(name)
-            local mod, err = loadSharedLib(name)
-            if not mod then error(err, 2) end
-            return mod
-        end,
-        tryRequire = loadSharedLib,
-        list = function()
-            local out = {}
-            for k in pairs(LIBS.cache) do out[#out + 1] = k end
-            table.sort(out)
-            return out
-        end,
-        reload = function(name)
-            requireCap("root")
-            LIBS.cache[name] = nil
-            return loadSharedLib(name)
-        end,
-    }
-
-    -- Service Registry: bounded API snapshots, per-process/global quotas,
-    -- and ownership checks. The dedicated component owns API validation;
-    -- process lifecycle and authorization remain in the kernel.
-    sys.registry = {
-        reserve = function(name, serviceName)
-            requireCap("root")
-            local validName, nameErr = RegistryManager.validateName(name)
-            if not validName then return false, nameErr end
-            local existing = IPC.registry[name]
-            if existing and existing.owner ~= proc.pid then
-                return false, "Cannot reserve service name '" .. name .. "': already registered by PID " .. tostring(existing.owner)
-            end
-            return RegistryManager.reserveProvider(name, serviceName)
-        end,
-        register = function(name, api)
-            local validName, nameErr = RegistryManager.validateName(name)
-            if not validName then return false, nameErr end
-
-            local providerAllowed, providerErr = RegistryManager.validateProviderRegistration(
-                name, proc.serviceName, hasCap("root"))
-            if not providerAllowed then return false, providerErr end
-
-            local existing = IPC.registry[name]
-            if existing and existing.owner ~= proc.pid and not hasCap("root") then
-                return false, "Service '" .. name .. "' is owned by PID " .. existing.owner
-            end
-
-            local stored, freezeErr = RegistryManager.freeze(api)
-            if stored == nil then return false, freezeErr end
-
-            local quotaLease = existing and existing.owner == proc.pid and existing.quotaLease or nil
-            if not quotaLease then
-                local quotaErr
-                quotaLease, quotaErr = QuotaManager.acquire(proc.quotaState, "registry_entries", 1)
-                if not quotaLease then return false, quotaErr or "Service registry quota exceeded" end
-            end
-
-            IPC.registry[name] = {
-                api = stored,
-                owner = proc.pid,
-                serviceName = proc.serviceName,
-                quotaLease = quotaLease,
-            }
-            if existing and existing.owner ~= proc.pid and existing.quotaLease then
-                QuotaManager.release(existing.quotaLease)
-            end
-            ipcPublish(proc.pid, "registry.registered", { name = name, owner = proc.pid })
-            return true
-        end,
-        unregister = function(name)
-            local validName = RegistryManager.validateName(name)
-            if not validName then return false end
-            local entry = IPC.registry[name]
-            if entry and (entry.owner == proc.pid or hasCap("root")) then
-                IPC.registry[name] = nil
-                if entry.quotaLease then QuotaManager.release(entry.quotaLease) end
-                return true
-            end
-            return false
-        end,
-        get = function(name)
-            local validName = RegistryManager.validateName(name)
-            if not validName then return nil end
-            local entry = IPC.registry[name]
-            return entry and entry.api or nil
-        end,
-        owner = function(name)
-            local validName = RegistryManager.validateName(name)
-            if not validName then return nil end
-            local entry = IPC.registry[name]
-            if not entry then return nil end
-            return entry.owner, entry.serviceName
-        end,
-        list = function()
-            local names = {}
-            for k, v in pairs(IPC.registry) do
-                names[#names + 1] = { name = k, owner = v.owner, serviceName = v.serviceName }
-            end
-            table.sort(names, function(a, b) return a.name < b.name end)
-            return names
-        end,
-    }
-
-    local procReadCaps = {
-        ["/proc/kmsg"] = "log_read",
-        ["/proc/procs"] = "proc_inspect",
-        ["/proc/stats"] = "monitor_read",
-        ["/proc/resources"] = "monitor_read",
-        ["/proc/ipc"] = "monitor_read",
-        ["/proc/quotas"] = "monitor_read",
-        ["/proc/metrics"] = "monitor_read",
-        ["/proc/sched"] = "monitor_read",
-        ["/proc/locks"] = "monitor_read",
-        ["/proc/claims"] = "monitor_read",
-        ["/proc/recovery"] = "monitor_read",
-        ["/proc/hardware"] = "monitor_read",
-    }
-
-    local function canWritePath(resolved, allowRoot)
-        if hasCap("fs_sys") then return true end
-        if (not allowRoot and resolved == "/") or isProtectedSystemPath(resolved) then
-            klog("WARN", "SEC", string.format("PID %d (%s) denied fs write: %s",
-                proc.pid, proc.name, tostring(resolved)))
-            return false, "Permission denied: protected system path '" .. resolved .. "' requires 'fs_sys'"
-        end
-        return true
-    end
-
-    sys.fs = {
-        resolve = function(p) return vfs.resolve(p, proc.cwd) end,
-        exists  = function(p) return vfs.exists(vfs.resolve(p, proc.cwd)) end,
-        isDir   = function(p) return vfs.isDir(vfs.resolve(p, proc.cwd)) end,
-        list    = function(p) return vfs.list(vfs.resolve(p or ".", proc.cwd)) end,
-        isProtected = function(p)
-            local resolved = vfs.resolve(p, proc.cwd)
-            return resolved == "/" or isProtectedSystemPath(resolved)
-        end,
-        open    = function(p, mode)
-            local resolved = vfs.resolve(p, proc.cwd)
-            local m = mode or "r"
-            local required = procReadCaps[resolved]
-            if required and not hasCap(required) then
-                return nil, "Permission denied: reading " .. resolved
-                    .. " requires capability '" .. required .. "'"
-            end
-            if not isReadOnlyMode(m) then
-                local allowed, perr = canWritePath(resolved, false)
-                if not allowed then return nil, perr end
-            end
-            local rawHandle, openErr = vfs.open(resolved, m)
-            if not rawHandle then return nil, openErr end
-            return trackVfsHandle(proc, rawHandle, resolved)
-        end,
-        makeDir = function(p)
-            local resolved = vfs.resolve(p, proc.cwd)
-            local allowed, perr = canWritePath(resolved, true)
-            if not allowed then return false, perr end
-            return vfs.makeDir(resolved)
-        end,
-        delete  = function(p)
-            local resolved = vfs.resolve(p, proc.cwd)
-            local allowed, perr = canWritePath(resolved, false)
-            if not allowed then return false, perr end
-            return vfs.delete(resolved)
-        end,
-        replace = function(src, dst)
-            local srcResolved = vfs.resolve(src, proc.cwd)
-            local dstResolved = vfs.resolve(dst, proc.cwd)
-            local srcAllowed, srcErr = canWritePath(srcResolved, false)
-            if not srcAllowed then return false, srcErr end
-            local dstAllowed, dstErr = canWritePath(dstResolved, false)
-            if not dstAllowed then return false, dstErr end
-
-            -- A replace is a short filesystem transaction. Keep the process
-            -- from being time-sliced between preserving the old file and
-            -- installing the new one.
-            local wasCritical = proc.preemptionDisabled
-            proc.preemptionDisabled = true
-            local ok, result, err = pcall(vfs.replace, srcResolved, dstResolved)
-            proc.preemptionDisabled = wasCritical
-            if not ok then return false, "VFS replace error: " .. tostring(result) end
-            return result, err
-        end,
-        mount   = function(target, fstype, driver)
-            -- Driverul este cod Lua executat ulterior de VFS. Montarea unui
-            -- driver custom ramane o operatiune root-only; capabilitatea
-            -- fs_unmount nu acorda dreptul de a instala cod driver.
-            requireCap("root")
-            local resolved = vfs.resolve(target, proc.cwd)
-            return vfs.mount(resolved, fstype, driver)
-        end,
-        unmount = function(target)
-            requireCap("fs_unmount")
-            local resolved = vfs.resolve(target, proc.cwd)
-            if resolved == "/" or isProtectedSystemPath(resolved) then
-                requireCap("fs_sys")
-            end
-            return vfs.unmount(resolved)
-        end,
-        mounts  = function() return vfs.mounts() end,
-        recoveryStatus = function() return vfs.recoveryStatus() end,
-        recover = function(target, options)
-            requireCap("fs_sys")
-            return vfs.recover(target, options)
-        end,
-    }
-
-    sys.hal = {
-        profile = function()
-            requireCap("monitor_read")
-            return shallowCopy(HAL.profile)
-        end,
-        list = function()
-            requireCap("monitor_read")
-            local out = {}
-            for name, dev in pairs(HAL.devices) do
-                out[#out + 1] = {
-                    name = name, type = dev.type, category = dev.category,
-                    methods = shallowCopy(dev.methods),
-                    owner = HAL.claims[name],
-                }
-            end
-            table.sort(out, function(a, b) return a.name < b.name end)
-            return out
-        end,
-        inspect = function(name)
-            requireCap("monitor_read")
-            local dev = HAL.devices[name]
-            if not dev then return nil end
-            return {
-                name = dev.name, type = dev.type, types = shallowCopy(dev.types),
-                category = dev.category, methods = shallowCopy(dev.methods),
-                owner = HAL.claims[name],
-            }
-        end,
-        claim = function(devName)
-            if not HAL.devices[devName] then return false, "Device not found: " .. tostring(devName) end
-            if not hasHalCapForDevice(devName) then
-                return false, "Permission denied: missing capability for device '" .. tostring(devName) .. "'"
-            end
-            if HAL.claims[devName] and HAL.claims[devName] ~= proc.pid then
-                return false, "Device already claimed by PID " .. HAL.claims[devName]
-            end
-            if HAL.claims[devName] ~= proc.pid then
-                HAL.claims[devName] = proc.pid
-                klog("INFO", "HAL", string.format("PID %d claimed %s", proc.pid, devName))
-                ipcPublish(0, "hal.claimed", { name = devName, owner = proc.pid })
-            end
-            return true
-        end,
-        release = function(devName)
-            local previousOwner = HAL.claims[devName]
-            if previousOwner == proc.pid or hasCap("root") then
-                if previousOwner ~= nil then
-                    HAL.claims[devName] = nil
-                    klog("INFO", "HAL", string.format("PID %d released %s", proc.pid, devName))
-                    ipcPublish(0, "hal.released", { name = devName, owner = previousOwner, reason = "release" })
-                end
-                return true
-            end
-            return false, "Not owner of " .. tostring(devName)
-        end,
-        owner = function(devName)
-            requireCap("monitor_read")
-            return HAL.claims[devName]
-        end,
-        diagnose = function(devName)
-            requireCap("hw_diag")
-            return HALDiagnostics.diagnose(devName, proc.pid)
-        end,
-        call = function(name, method, ...)
-            if not host.peripheral or not host.peripheral.isPresent(name) then
-                return false, "Device not present: " .. tostring(name)
-            end
-            if not hasHalCapForDevice(name) then
-                return false, "Permission denied: missing capability for device '" .. tostring(name) .. "'"
-            end
-            local owner = HAL.claims[name]
-            if owner and owner ~= proc.pid and not hasCap("root") then
-                return false, "Device '" .. name .. "' is claimed by PID " .. owner
-            end
-            return pcall(host.peripheral.call, name, method, ...)
-        end,
-        term = function()
-            requireCap("display")
-            return HAL.readonlyTerm
-        end,
-        turtle = function()
-            requireCap("hw")
-            return buildReadonlyTurtle(proc)
-        end,
-        redstone = function()
-            requireCap("hw")
-            return HAL.readonlyRedstone
-        end,
-        http = function()
-            requireCap("net")
-            if not host.http then return nil end
-
-            local function invokeOwned(family, url, label, fn, ...)
-                if type(url) ~= "string" or #url == 0 then
-                    return false, "Expected non-empty URL"
-                end
-                local owner, ownerErr = claimHostEvent(proc, family, url, label)
-                if not owner then return false, ownerErr end
-                local called, accepted, detail = pcall(fn, ...)
-                if not called or accepted ~= true then
-                    releaseHostEvent(owner, "host operation rejected")
-                    if not called then return false, tostring(accepted) end
-                    return false, tostring(detail or "Host rejected operation")
-                end
-                return true
-            end
-
-            local function checkURLAsync(url)
-                if type(host.http.checkURLAsync) ~= "function" then
-                    return false, "checkURLAsync not supported"
-                end
-                return invokeOwned("http_check", url, "http-check:" .. tostring(url),
-                    host.http.checkURLAsync, url)
-            end
-
-            local function requestAsync(urlOrOptions, body, headers, binary)
-                if type(host.http.request) ~= "function" then
-                    return false, "HTTP requests not supported"
-                end
-                local url = type(urlOrOptions) == "table" and urlOrOptions.url or urlOrOptions
-                if type(url) ~= "string" then return false, "Expected string URL" end
-                return invokeOwned("http_request", url, "http-request:" .. url,
-                    host.http.request, urlOrOptions, body, headers, binary)
-            end
-
-            local function websocketAsync(urlOrOptions, headers)
-                if type(host.http.websocketAsync) ~= "function" then
-                    return false, "Websockets not supported"
-                end
-                local url = type(urlOrOptions) == "table" and urlOrOptions.url or urlOrOptions
-                if type(url) ~= "string" then return false, "Expected string URL" end
-                return invokeOwned("websocket", url, "websocket:" .. url,
-                    host.http.websocketAsync, urlOrOptions, headers)
-            end
-
-            local function checkURLSync(url)
-                if type(url) ~= "string" then
-                    return false, "Expected string URL"
-                end
-                local accepted, requestErr = checkURLAsync(url)
-                if not accepted then return false, requestErr end
-                while true do
-                    local ev, checkUrl, checkOk, checkErr = coroutine.yield("http_check")
-                    if ev == "http_check" and checkUrl == url then
-                        return checkOk, checkErr
-                    end
-                end
-            end
-
-            local function doHttpSync(isPost, urlOrOpts, bodyOrHeaders, headers, binary)
-                local reqUrl, reqArg
-                if type(urlOrOpts) == "table" then
-                    reqUrl = urlOrOpts.url
-                    reqArg = shallowCopy(urlOrOpts)
-                    if isPost then
-                        reqArg.method = reqArg.method or "POST"
-                        if reqArg.body == nil then reqArg.body = "" end
-                    end
-                else
-                    reqUrl = urlOrOpts
-                end
-                if type(reqUrl) ~= "string" then
-                    return nil, "Expected string URL"
-                end
-                if host.http.checkURLAsync then
-                    local allowed, checkErr = checkURLSync(reqUrl)
-                    if not allowed then return nil, checkErr end
-                end
-
-                local accepted, requestErr
-                if reqArg then
-                    accepted, requestErr = requestAsync(reqArg)
-                elseif isPost then
-                    accepted, requestErr = requestAsync(reqUrl, bodyOrHeaders or "", headers, binary)
-                else
-                    accepted, requestErr = requestAsync(reqUrl, nil, bodyOrHeaders, headers)
-                end
-                if not accepted then return nil, requestErr or "HTTP request rejected" end
-
-                while true do
-                    local ev, p1, p2, p3 = coroutine.yield({ http_success = true, http_failure = true })
-                    if p1 == reqUrl then
-                        if ev == "http_success" then
-                            return p2
-                        elseif ev == "http_failure" then
-                            return nil, p2, p3
-                        end
-                    end
-                end
-            end
-
-            local function websocketSync(urlOrOptions, headers)
-                local reqUrl = type(urlOrOptions) == "table" and urlOrOptions.url or urlOrOptions
-                if type(reqUrl) ~= "string" then return false, "Expected string URL" end
-                local accepted, requestErr = websocketAsync(urlOrOptions, headers)
-                if not accepted then return false, requestErr end
-                while true do
-                    local ev, p1, p2 = coroutine.yield({
-                        websocket_success = true,
-                        websocket_failure = true,
-                    })
-                    if p1 == reqUrl then
-                        if ev == "websocket_success" then return p2 end
-                        if ev == "websocket_failure" then return false, p2 end
-                    end
-                end
-            end
-
-            return readonlyView({
-                request = requestAsync,
-                checkURL = checkURLSync,
-                checkURLAsync = checkURLAsync,
-                websocketAsync = websocketAsync,
-                get = function(url, headers, binary)
-                    return doHttpSync(false, url, headers, binary)
-                end,
-                post = function(url, body, headers, binary)
-                    return doHttpSync(true, url, body, headers, binary)
-                end,
-                websocket = websocketSync,
-            })
-        end,
-    }
-
-    sys.monitor = {
-        snapshot = function()
-            requireCap("monitor_read")
-            return collectSystemMetrics()
-        end,
-        ipc = function()
-            requireCap("monitor_read")
-            return collectIpcDiagnostics()
-        end,
-    }
-
-    sys.power = {
-        reboot = function()
-            requireCap("power")
-            powerAction = "reboot"
+    local SyscallSystemFactory = loadKernelComponent("/boot/kernel/syscall_system.lua")
+    local buildSystemSyscall = SyscallSystemFactory({
+        MonotonicClock = MonotonicClock,
+        host = host,
+        klog = klog,
+        klogBuf = klogBuf,
+        setPowerState = function(action)
+            powerAction = action
             running = false
-            host.os.queueEvent("__k_power")
         end,
-        shutdown = function()
-            requireCap("power")
-            powerAction = "shutdown"
-            running = false
-            host.os.queueEvent("__k_power")
-        end,
-    }
+        shallowCopy = shallowCopy,
+        uptime = uptime,
+    })
 
-    return readonlyView(sys)
+    local SyscallApiFactory = loadKernelComponent("/boot/kernel/syscall_api.lua")
+    buildSyscallAPI = SyscallApiFactory({
+        CapabilityPolicy = CapabilityPolicy,
+        KERNEL_VERSION = KERNEL_VERSION,
+        KEYS = KEYS,
+        PRIORITY = PRIORITY,
+        SIGNALS = SIGNALS,
+        readonlyView = readonlyView,
+        buildIoSyscall = buildIoSyscall,
+        buildProcSyscall = buildProcSyscall,
+        buildIpcSyscall = buildIpcSyscall,
+        buildLockSyscall = buildLockSyscall,
+        buildLibSyscall = buildLibSyscall,
+        buildRegistrySyscall = buildRegistrySyscall,
+        buildFsSyscall = buildFsSyscall,
+        buildHalSyscall = buildHalSyscall,
+        buildMonitorSyscall = buildMonitorSyscall,
+        buildSystemSyscall = buildSystemSyscall,
+        initServices = { servicePolicy = ServicePolicy, manifestManager = ManifestManager },
+    })
+
 end
 
 local function createSandboxEnv(sys)
@@ -3206,11 +1257,6 @@ local function createSandboxEnv(sys)
                 if not results[1] or results[2] ~= TIME_SLICE_TOKEN then
                     return luaBase.table.unpack(results, 1, results.n)
                 end
-                -- The child yielded only because its internal instruction
-                -- budget expired. Propagate the private marker through the
-                -- caller coroutine so the kernel scheduler can run other
-                -- processes before this wrapper resumes the child. The marker
-                -- never becomes a result of coroutine.resume() in user code.
                 luaBase.coroutine.yield(TIME_SLICE_TOKEN)
                 args = { n = 0 }
             end
@@ -3253,6 +1299,9 @@ local function createSandboxEnv(sys)
     }
     env._G = env
     env.load = function(chunk, chunkname, _, customEnv)
+        if type(chunkname) == "string" and WATCHDOG_CRITICAL_SOURCES[chunkname] then
+            chunkname = "=(NyxOS user load) " .. chunkname
+        end
         return luaBase.load(chunk, chunkname, "t", customEnv or env)
     end
     return env
@@ -3262,10 +1311,8 @@ spawnProcess = function(name, target, opts, spawnContext)
     local normalizedOpts, optionsErr = SpawnPolicy.normalize(name, target, opts, spawnContext)
     if not normalizedOpts then return nil, optionsErr end
     opts = normalizedOpts
-
-    -- Resolve caller-controlled paths before any quota or resource reservation.
-    -- VFS resolution is expected to be pure; pcall also contains driver/runtime
-    -- faults and keeps failed preflight attempts side-effect free.
+    local pid = ProcessCatalog.peekNextPid()
+    local procName = name or ("proc_" .. pid)
     local cwdOk, resolvedCwd = pcall(vfs.resolve, opts.cwd, "/")
     if not cwdOk or type(resolvedCwd) ~= "string" or resolvedCwd == "" then
         return nil, "Cannot resolve process cwd: " .. tostring(resolvedCwd)
@@ -3276,32 +1323,43 @@ spawnProcess = function(name, target, opts, spawnContext)
     end
     opts.cwd = resolvedCwd
 
-    local pid = SCHED.nextPid
-    local procName = name or ("proc_" .. pid)
+    local isBootstrapSpawn = spawnContext and spawnContext.bootstrap == true
+    if isBootstrapSpawn then
+        if procName ~= "init" or resolvedTarget ~= "/sys/init.lua" then
+            return nil, "Bootstrap spawn is restricted to PID 1 at /sys/init.lua"
+        end
+    elseif procName == "init" or resolvedTarget == "/sys/init.lua" then
+        return nil, "PID 1 can only be spawned through the verified bootstrap path"
+    end
+
     local quotaState, quotaStateErr = QuotaManager.createProcess(
         { pid = pid, name = procName }, opts.limits)
     if not quotaState then
         return nil, "Invalid process quotas: " .. tostring(quotaStateErr)
     end
 
-    -- All caller-controlled options are validated before reserving global or
-    -- parent resources. From this point onward every acquired lease is tracked.
     local processQuotaLease, processQuotaErr = QuotaManager.acquireGlobal("processes", 1)
     if not processQuotaLease then
         QuotaManager.releaseAllLocal(quotaState)
         return nil, processQuotaErr
     end
-    SCHED.nextPid = SCHED.nextPid + 1
+    local pidCommitted, pidCommitErr = ProcessCatalog.commitNextPid(pid)
+    if not pidCommitted then
+        QuotaManager.release(processQuotaLease)
+        QuotaManager.releaseAllLocal(quotaState)
+        return nil, "Cannot allocate process PID: " .. tostring(pidCommitErr)
+    end
 
     local prio = opts.priority or PRIORITY.NORMAL
 
     local parentProc = spawnContext and spawnContext.parent
-        or (opts.ppid and SCHED.procs[opts.ppid] or nil)
+        or (opts.ppid and ProcessCatalog.getActive(opts.ppid) or nil)
     local parentQuotaResourceId = nil
     if parentProc then
         local childQuotaLease, childQuotaErr = QuotaManager.acquire(
             parentProc.quotaState, "child_processes", 1)
         if not childQuotaLease then
+            ProcessCatalog.abandonPid(pid)
             QuotaManager.release(processQuotaLease)
             QuotaManager.releaseAllLocal(quotaState)
             return nil, childQuotaErr
@@ -3311,6 +1369,7 @@ spawnProcess = function(name, target, opts, spawnContext)
                 return QuotaManager.release(childQuotaLease)
             end, "child:" .. tostring(pid))
         if not resourceId then
+            ProcessCatalog.abandonPid(pid)
             QuotaManager.release(childQuotaLease)
             QuotaManager.release(processQuotaLease)
             QuotaManager.releaseAllLocal(quotaState)
@@ -3325,6 +1384,7 @@ spawnProcess = function(name, target, opts, spawnContext)
         ppid = opts.ppid or 0,
         name = procName,
         serviceName = opts.serviceName,
+        bootstrap = spawnContext and spawnContext.bootstrap == true or false,
         state = "ready",
         priority = prio,
         cwd = opts.cwd,
@@ -3335,12 +1395,10 @@ spawnProcess = function(name, target, opts, spawnContext)
             stdout = ioCfg.stdout,
             stderr = ioCfg.stderr or ioCfg.stdout,
         },
-        mailbox = {},
-        subs = {},
         traps = {},
-        locks = {},
         writePipes = {},
         readPipes = {},
+        resourceOwnerToken = {},
         queuedInternal = {},
         pendingWakeups = {},
         readyQueued = false,
@@ -3353,12 +1411,8 @@ spawnProcess = function(name, target, opts, spawnContext)
         processQuotaResourceId = nil,
         parentQuotaResourceId = parentQuotaResourceId,
         parentQuotaRegistry = parentProc and parentProc.resources or nil,
-        timers = {},
         waitingPipe = nil,
         waitingPipeWrite = nil,
-        waitingLock = nil,
-        waitingLockLease = nil,
-        waitingOnPid = nil,
         filter = nil,
         filterSet = nil,
         cpuMs = 0,
@@ -3367,6 +1421,13 @@ spawnProcess = function(name, target, opts, spawnContext)
         maxSliceMs = 0,
         hogWarnings = 0,
         lastHogTime = 0,
+        watchdogHooked = false,
+        watchdogPreemptions = 0,
+        watchdogOverruns = 0,
+        watchdogDeferredHooks = 0,
+        watchdogLastDeferredHooks = 0,
+        watchdogMaxDeferredHooks = 0,
+        watchdogLastOverrunReason = nil,
     }
     proc.resources = ResourceManager.create({ pid = proc.pid, name = proc.name })
 
@@ -3380,6 +1441,7 @@ spawnProcess = function(name, target, opts, spawnContext)
     end
 
     local function failSpawn(reason)
+        ProcessCatalog.abandonPid(pid)
         rollbackPipeRefs()
         local releasedOnSpawnFailure, failedOnSpawnFailure = 0, 0
         local failedByKind = {}
@@ -3394,8 +1456,6 @@ spawnProcess = function(name, target, opts, spawnContext)
             proc.parentQuotaResourceId = nil
         end
         if proc.resources and proc.processQuotaResourceId then
-            -- Normally handled by releaseAll above; this is an idempotent
-            -- fallback for a partially initialized resource registry.
             ResourceManager.release(proc.resources, proc.processQuotaResourceId, "spawn failed")
         else
             QuotaManager.release(processQuotaLease)
@@ -3412,44 +1472,66 @@ spawnProcess = function(name, target, opts, spawnContext)
 
     local function attachWriteRef(stream)
         local pipe = stream and PIPES.writerMap[stream] or nil
-        if pipe and not pipe.quotaReleased then
-            pipe.writers = pipe.writers + 1
-            proc.writePipes[pipe] = (proc.writePipes[pipe] or 0) + 1
+        if not pipe then return true end
+        if pipe.quotaReleased or not PIPES.valid[pipe] or pipe.closed or pipe.broken then
+            return false, "Cannot inherit a closed or finalized pipe writer"
         end
+        if not parentProc or (parentProc.writePipes[pipe] or 0) <= 0 then
+            return false, "Cannot inherit a pipe writer without an active caller reference"
+        end
+        pipe.writers = pipe.writers + 1
+        proc.writePipes[pipe] = (proc.writePipes[pipe] or 0) + 1
+        return true
     end
     local function attachReadRef(stream)
         local pipe = stream and PIPES.readerMap[stream] or nil
-        if pipe and not pipe.quotaReleased then
-            pipe.readers = pipe.readers + 1
-            proc.readPipes[pipe] = (proc.readPipes[pipe] or 0) + 1
+        if not pipe then return true end
+        if pipe.quotaReleased or not PIPES.valid[pipe] or pipe.broken then
+            return false, "Cannot inherit a closed or finalized pipe reader"
         end
+        if not parentProc or (parentProc.readPipes[pipe] or 0) <= 0 then
+            return false, "Cannot inherit a pipe reader without an active caller reference"
+        end
+        pipe.readers = pipe.readers + 1
+        proc.readPipes[pipe] = (proc.readPipes[pipe] or 0) + 1
+        return true
     end
 
-    attachReadRef(proc.io.stdin)
-    attachWriteRef(proc.io.stdout)
-    if proc.io.stderr ~= proc.io.stdout then attachWriteRef(proc.io.stderr) end
+    local attachOK, attachErr = attachReadRef(proc.io.stdin)
+    if not attachOK then return failSpawn(attachErr) end
+    attachOK, attachErr = attachWriteRef(proc.io.stdout)
+    if not attachOK then return failSpawn(attachErr) end
+    if proc.io.stderr ~= proc.io.stdout then
+        attachOK, attachErr = attachWriteRef(proc.io.stderr)
+        if not attachOK then return failSpawn(attachErr) end
+    end
 
     if type(target) ~= "string" then
         return failSpawn("Security violation: spawn target must be a VFS file path")
     end
 
-    local openOk, h, openErr = pcall(vfs.open, resolvedTarget, "r")
+    local openOk, h, openErr = pcall(vfs.open, resolvedTarget, "rb")
     if not openOk then
         return failSpawn("VFS error opening " .. resolvedTarget .. ": " .. tostring(h))
     end
     if not h then
         return failSpawn("Cannot open " .. resolvedTarget .. ": " .. tostring(openErr))
     end
-    local readOk, src = pcall(function() return h.readAll() end)
-    local closeOk, closeResult = pcall(function() return h.close() end)
-    if not readOk then
-        return failSpawn("Cannot read " .. resolvedTarget .. ": " .. tostring(src))
+    local src, sourceErr = readHandleSource(h, resolvedTarget, MAX_PROCESS_SOURCE_BYTES)
+    if src == nil then
+        return failSpawn(sourceErr or ("Invalid source data in " .. resolvedTarget))
     end
-    if not closeOk or closeResult == false then
-        return failSpawn("Cannot close " .. resolvedTarget .. ": " .. tostring(closeResult))
-    end
-    if type(src) ~= "string" then
-        return failSpawn("Invalid source data in " .. resolvedTarget)
+
+    if isBootstrapSpawn then
+        local verifyOK, recordOrErr = pcall(
+            verifyBuildSource, src, resolvedTarget, "chunk", MAX_PROCESS_SOURCE_BYTES)
+        if not verifyOK then
+            return failSpawn("PID 1 build-integrity verification failed: " .. tostring(recordOrErr))
+        end
+        if recordOrErr.id ~= "pid1" then
+            return failSpawn("PID 1 source is not declared by the core build manifest")
+        end
+        BUILD_STATUS.verified[recordOrErr.id] = true
     end
 
     local sys = buildSyscallAPI(proc)
@@ -3459,8 +1541,6 @@ spawnProcess = function(name, target, opts, spawnContext)
     if not loadOk then return failSpawn("Cannot compile " .. resolvedTarget .. ": " .. tostring(fn)) end
     if not fn then return failSpawn("Compile error in " .. resolvedTarget .. ": " .. tostring(err)) end
 
-    -- Process arguments are validated, data-only snapshots. Explicit I/O
-    -- handles are the only supported reference-delegation channel.
     local args = opts.args or {}
     proc.entryWrapper = function()
         local results = luaBase.table.pack(fn(sys, table.unpack(args)))
@@ -3473,17 +1553,29 @@ spawnProcess = function(name, target, opts, spawnContext)
     if not hookOk then return failSpawn("Cannot install process watchdog: " .. tostring(hooked)) end
     proc.watchdogHooked = hooked == true
 
-    SCHED.procs[pid] = proc
-    SCHED.procOrder[#SCHED.procOrder + 1] = pid
+    local mailboxOK, mailboxErr = IPCManager.registerProcess(proc)
+    if not mailboxOK then
+        return failSpawn("Cannot initialize process IPC mailbox: " .. tostring(mailboxErr))
+    end
+
+    local published, publishErr = ProcessCatalog.addActive(proc)
+    if not published then
+        IPCManager.clearMailbox(proc)
+        IPCManager.unregisterProcess(proc)
+        return failSpawn("Cannot publish process identity: " .. tostring(publishErr))
+    end
     klog("INFO", "PROC", string.format("Spawned PID %d (%s) [%s] quotas=%d",
         pid, proc.name, PRIORITY_NAMES[proc.priority] or "NORM",
         QuotaManager.snapshot(proc.quotaState).totalLeases))
     local queued, queueErr = enqueueInternal("__spawn__", pid)
     if not queued then
-        SCHED.procs[pid] = nil
-        for i = #SCHED.procOrder, 1, -1 do
-            if SCHED.procOrder[i] == pid then table.remove(SCHED.procOrder, i); break end
+        local removed, removeErr = ProcessCatalog.removeActive(pid, proc)
+        if not removed then
+            klog("ERROR", "PROC", "Spawn rollback could not remove PID "
+                .. tostring(pid) .. " from ProcessCatalog: " .. tostring(removeErr))
         end
+        IPCManager.clearMailbox(proc)
+        IPCManager.unregisterProcess(proc)
         return failSpawn("Cannot queue process start: " .. tostring(queueErr))
     end
     return pid
@@ -3491,8 +1583,7 @@ end
 
 local function collectResourceDiagnostics()
     local out = { total = 0, byKind = {}, processes = {} }
-    for _, pid in ipairs(SCHED.procOrder) do
-        local p = SCHED.procs[pid]
+    for _, p in ipairs(ProcessCatalog.listActive()) do
         if p and p.resources then
             local counts = ResourceManager.counts(p.resources)
             out.total = out.total + counts.total
@@ -3517,43 +1608,93 @@ local function collectResourceDiagnostics()
     return out
 end
 
-collectIpcDiagnostics = function()
+collectResourceAudit = function()
     local out = {
-        attempted = IPC.metrics.attempted,
-        delivered = IPC.metrics.delivered,
-        dropped = IPC.metrics.dropped,
-        payloadBytes = IPC.metrics.payloadBytes,
-        mailboxPayloadBytes = IPC.metrics.mailboxPayloadBytes,
-        mailboxPayloadHighWater = IPC.metrics.mailboxPayloadHighWater,
-        payloadEntries = IPC.metrics.payloadEntries,
-        mailboxPayloadEntries = IPC.metrics.mailboxPayloadEntries,
-        mailboxPayloadEntriesHighWater = IPC.metrics.mailboxPayloadEntriesHighWater,
-        mailboxHighWater = IPC.metrics.mailboxHighWater,
-        wakeupFailures = IPC.metrics.wakeupFailures,
-        rpcCompleted = IPC.metrics.rpcCompleted,
-        rpcTimedOut = IPC.metrics.rpcTimedOut,
-        rpcFailed = IPC.metrics.rpcFailed,
+        ok = true,
+        errorCount = 0,
+        resources = { ok = true, errorCount = 0, errors = {}, processes = {} },
+        quotas = QuotaManager.audit(),
+    }
+
+    local function addResourceErrors(scope, audit)
+        if audit.ok then return end
+        out.ok = false
+        out.resources.ok = false
+        for i = 1, #(audit.errors or {}) do
+            out.errorCount = out.errorCount + 1
+            out.resources.errorCount = out.resources.errorCount + 1
+            out.resources.errors[#out.resources.errors + 1] = scope .. ": " .. audit.errors[i]
+        end
+    end
+
+    for _, proc in ipairs(ProcessCatalog.listActive()) do
+        if proc and proc.resources then
+            local audit = ResourceManager.audit(proc.resources)
+            out.resources.processes[#out.resources.processes + 1] = {
+                pid = proc.pid,
+                name = proc.name,
+                audit = audit,
+            }
+            addResourceErrors("PID " .. tostring(proc.pid) .. " (" .. tostring(proc.name) .. ")", audit)
+        end
+    end
+
+    local orphanAudit = ResourceManager.auditOrphans()
+    out.resources.orphans = orphanAudit
+    addResourceErrors("orphan registry", orphanAudit)
+
+    if not out.quotas.ok then
+        out.ok = false
+        for i = 1, #(out.quotas.errors or {}) do
+            out.errorCount = out.errorCount + 1
+        end
+    end
+    table.sort(out.resources.processes, function(a, b) return a.pid < b.pid end)
+    return out
+end
+
+collectIpcDiagnostics = function()
+    local metrics = IPCManager.getMetrics()
+    local summary = IPCManager.getSummary()
+    local out = {
+        attempted = metrics.attempted,
+        delivered = metrics.delivered,
+        dropped = metrics.dropped,
+        payloadBytes = metrics.payloadBytes,
+        mailboxPayloadBytes = metrics.mailboxPayloadBytes,
+        mailboxPayloadHighWater = metrics.mailboxPayloadHighWater,
+        payloadEntries = metrics.payloadEntries,
+        mailboxPayloadEntries = metrics.mailboxPayloadEntries,
+        mailboxPayloadEntriesHighWater = metrics.mailboxPayloadEntriesHighWater,
+        mailboxHighWater = metrics.mailboxHighWater,
+        wakeupFailures = metrics.wakeupFailures,
+        rpcCompleted = metrics.rpcCompleted,
+        rpcTimedOut = metrics.rpcTimedOut,
+        rpcFailed = metrics.rpcFailed,
         mailboxMessages = 0,
         subscriptions = 0,
         pendingRpc = 0,
+        rpcAwaitingCaller = 0,
+        rpcStates = {
+            queued = 0,
+            in_flight = 0,
+            replied = 0,
+            expired = 0,
+            target_exited = 0,
+        },
         mailboxes = {},
     }
-    for _, pid in ipairs(SCHED.procOrder) do
-        local p = SCHED.procs[pid]
+    for _, p in ipairs(ProcessCatalog.listActive()) do
         if p then
-            local mailboxCount = #p.mailbox
+            local mailbox = IPCManager.mailboxSnapshot(p)
+            local mailboxCount = mailbox.messages
             out.mailboxMessages = out.mailboxMessages + mailboxCount
             if mailboxCount > 0 then
-                local mailboxBytes, mailboxEntries = 0, 0
-                for i = 1, mailboxCount do
-                    mailboxBytes = mailboxBytes + (p.mailbox[i].payloadBytes or 0)
-                    mailboxEntries = mailboxEntries + (p.mailbox[i].payloadEntries or 0)
-                end
                 local quota = QuotaManager.snapshot(p.quotaState)
                 out.mailboxes[#out.mailboxes + 1] = {
                     pid = p.pid, name = p.name, messages = mailboxCount,
-                    payloadBytes = mailboxBytes,
-                    payloadEntries = mailboxEntries,
+                    payloadBytes = mailbox.payloadBytes,
+                    payloadEntries = mailbox.payloadEntries,
                     payloadEntryLimit = (quota.limits.ipc_payload_entries or 0)
                         + (quota.limits.ipc_critical_payload_entries or 0),
                     limit = (quota.limits.ipc_messages or 0)
@@ -3564,10 +1705,10 @@ collectIpcDiagnostics = function()
             end
         end
     end
-    for _, subscribers in pairs(IPC.subs) do
-        for _ in pairs(subscribers) do out.subscriptions = out.subscriptions + 1 end
-    end
-    for _ in pairs(IPC.pendingRpc) do out.pendingRpc = out.pendingRpc + 1 end
+    out.subscriptions = summary.subscriptions
+    out.pendingRpc = summary.pendingRpc
+    out.rpcAwaitingCaller = summary.rpcAwaitingCaller
+    out.rpcStates = summary.rpcStates
     table.sort(out.mailboxes, function(a, b) return a.pid < b.pid end)
     return out
 end
@@ -3576,8 +1717,7 @@ collectSystemMetrics = function()
     local now = uptime()
     local stateCounts = { ready = 0, running = 0, waiting = 0, stopped = 0, dead = 0 }
     local processes = {}
-    for _, pid in ipairs(SCHED.procOrder) do
-        local p = SCHED.procs[pid]
+    for _, p in ipairs(ProcessCatalog.listActive()) do
         if p then
             local reportedState = p.readyQueued and "ready" or p.state
             stateCounts[reportedState] = (stateCounts[reportedState] or 0) + 1
@@ -3601,6 +1741,12 @@ collectSystemMetrics = function()
                 totalReadyWaitMs = p.totalReadyWaitMs or 0,
                 maxReadyWaitMs = p.maxReadyWaitMs or 0,
                 hogWarnings = p.hogWarnings,
+                watchdogHooked = p.watchdogHooked == true,
+                watchdogPreemptions = p.watchdogPreemptions or 0,
+                watchdogOverruns = p.watchdogOverruns or 0,
+                watchdogLastDeferredHooks = p.watchdogLastDeferredHooks or 0,
+                watchdogMaxDeferredHooks = p.watchdogMaxDeferredHooks or 0,
+                watchdogLastOverrunReason = p.watchdogLastOverrunReason,
                 resourceCount = resourceSnapshot.total,
                 resourceTypes = resourceSnapshot.byKind,
                 quotaUsage = quotaSnapshot.usage,
@@ -3613,132 +1759,100 @@ collectSystemMetrics = function()
     local ipcStats = collectIpcDiagnostics()
     local quotaStats = QuotaManager.snapshotGlobal()
     local recentExits, recentFailures = 0, 0
-    for i = 1, #SCHED.exitOrder do
-        local exitRecord = SCHED.exitHistory[SCHED.exitOrder[i]]
-        if exitRecord then
-            recentExits = recentExits + 1
-            if not exitRecord.ok then recentFailures = recentFailures + 1 end
-        end
+    local exitSnapshot = ProcessCatalog.getExitHistorySnapshot()
+    for i = 1, #exitSnapshot do
+        local exitRecord = exitSnapshot[i]
+        recentExits = recentExits + 1
+        if not exitRecord.ok then recentFailures = recentFailures + 1 end
     end
     local elapsedMs = math.max(1, now * 1000)
     return {
         version = KERNEL_VERSION,
+        build = buildIntegritySnapshot(),
         uptime = now,
         processCount = #processes,
         processStates = stateCounts,
         recentExitCount = recentExits,
         recentFailureCount = recentFailures,
-        exitHistoryCapacity = ZOMBIE_MAX,
+        exitHistoryCapacity = ProcessCatalog.getExitHistoryCapacity(),
         processes = processes,
         cpu = {
-            totalCpuMs = SCHED.totalCpuMs,
-            totalResumes = SCHED.totalResumes,
-            estimatedBusyPercent = (SCHED.totalCpuMs / elapsedMs) * 100,
+            totalCpuMs = SCHED_METRICS.totalCpuMs,
+            totalResumes = SCHED_METRICS.totalResumes,
+            estimatedBusyPercent = (SCHED_METRICS.totalCpuMs / elapsedMs) * 100,
         },
         scheduler = schedulerStats,
         ipc = ipcStats,
         quotas = quotaStats,
-        totalEvents = SCHED.totalEvents,
-        totalReadyWaitMs = SCHED.totalReadyWaitMs,
-        maxReadyWaitMs = SCHED.maxReadyWaitMs,
-        wakeupsDropped = SCHED.totalWakeupsDropped,
+        totalEvents = SCHED_METRICS.totalEvents,
+        totalReadyWaitMs = SCHED_METRICS.totalReadyWaitMs,
+        maxReadyWaitMs = SCHED_METRICS.maxReadyWaitMs,
+        wakeupsDropped = SCHED_METRICS.totalWakeupsDropped,
     }
 end
 
--- =========================================================================
--- 12. Montare VFS + Discuri Prezente la Boot
--- =========================================================================
-local function initVFS()
-    local h, err = host.fs.open("/sys/vfs/init.lua", "r")
-    if not h then error("Missing VFS core: /sys/vfs/init.lua (" .. tostring(err) .. ")") end
-    local src = h.readAll()
-    h.close()
+local VFSBootFactory = loadKernelComponent("/boot/kernel/vfs_boot.lua")
+local initVFS = VFSBootFactory({
+    loadVfsBootstrapChunk = loadVfsBootstrapChunk,
+    ProcessCatalog = ProcessCatalog,
+    host = host,
+    uptime = uptime,
+    KERNEL_VERSION = KERNEL_VERSION,
+    klogBuf = klogBuf,
+    SchedulerMetrics = SCHED_METRICS,
+    PRIORITY_NAMES = PRIORITY_NAMES,
+    getLocks = function() return LockManager.snapshot() end,
+    HAL = HAL,
+    collectResourceDiagnostics = collectResourceDiagnostics,
+    ReadyQueue = ReadyQueue,
+    collectIpcDiagnostics = collectIpcDiagnostics,
+    QuotaManager = QuotaManager,
+    collectSystemMetrics = collectSystemMetrics,
+    getVfs = function() return vfs end,
+})
+vfs = initVFS()
+klog("INFO", "VFS", "Mounted /, /tmp, /proc, /dev")
 
-    local vfsEnv = {}
-    for k, v in pairs(luaBase) do vfsEnv[k] = v end
-    vfsEnv._G = vfsEnv
+local StorageMountManagerFactory = loadKernelComponent("/boot/storage_mount_manager.lua")
+local StorageMounts = StorageMountManagerFactory({
+    peripheral = host.peripheral,
+    vfs = vfs,
+    log = function(level, message) klog(level, "VFS", message) end,
+    -- Storage recovery workers are resumed serially by the kernel event loop.
+    -- A mutation callback therefore cannot interleave with another kernel task.
+    atomicSection = function(callback) return callback() end,
+})
+if host.peripheral then StorageMounts.mountExisting(HAL.devices) end
 
-    local vfsLoader, lerr = luaBase.load(src, "@/sys/vfs/init.lua", "t", vfsEnv)
-    if not vfsLoader then error("VFS syntax error: " .. tostring(lerr)) end
+local PeripheralEventHandlerFactory = loadKernelComponent(
+    "/boot/kernel/peripheral_event_handler.lua")
+local PeripheralEventHandler = PeripheralEventHandlerFactory({
+    HAL = HAL,
+    peripheral = host.peripheral,
+    classifyPeripheral = HalRuntime.classifyPeripheral,
+    StorageMounts = StorageMounts,
+    ipcPublish = ipcPublish,
+    klog = klog,
+})
 
-    vfs = vfsLoader({
-        hostFs = host.fs,
-        getUptime = uptime,
-        getVersion = function() return KERNEL_VERSION end,
-        getKlog = function() return klogBuf end,
-        getProcs = function()
-            local out = {}
-            for _, pid in ipairs(SCHED.procOrder) do
-                if SCHED.procs[pid] then out[#out + 1] = SCHED.procs[pid] end
+SCHED_METRICS.bootRecoveryToken = { cancelled = false }
+
+-- Bootstrap recovery is deliberately synchronous and bounded. PID 1 and the
+-- NyxOS scheduler do not exist yet, so there are no NyxOS processes to schedule
+-- between recovery batches. Yielding here would hand control to CraftOS's
+-- outer event dispatcher and make boot depend on an external event. Runtime
+-- storage recovery remains incremental in StorageMountManager.stepRecoveries.
+local recoveryOk, recoveryReport = pcall(vfs.recover, nil,
+    { maxEntries = 4096, maxDepth = 24, batchSize = 64 }, {
+        token = SCHED_METRICS.bootRecoveryToken,
+        yieldStep = function()
+            if SCHED_METRICS.bootRecoveryToken.cancelled then
+                error("Boot VFS recovery cancelled", 0)
             end
-            return out
+            -- Intentional no-yield checkpoint: bounded batch boundary before PID 1.
         end,
-        getStats = function()
-            return {
-                uptime = uptime(),
-                procCount = #SCHED.procOrder,
-                totalResumes = SCHED.totalResumes,
-                totalCpuMs = SCHED.totalCpuMs,
-                totalEvents = SCHED.totalEvents,
-                priorityNames = PRIORITY_NAMES,
-            }
-        end,
-        getLocks = function()
-            local out = {}
-            for name, lk in pairs(LOCKS.table) do
-                out[#out + 1] = { name = name, owner = lk.owner, waiting = #lk.waiters }
-            end
-            table.sort(out, function(a, b) return a.name < b.name end)
-            return out
-        end,
-        getClaims = function()
-            local out = {}
-            for dev, pid in pairs(HAL.claims) do
-                out[#out + 1] = { device = dev, owner = pid }
-            end
-            table.sort(out, function(a, b) return a.device < b.device end)
-            return out
-        end,
-        getHardware = function() return HAL.profile, HAL.devices end,
-        getResources = collectResourceDiagnostics,
-        getScheduler = function() return ReadyQueue.stats(uptime()) end,
-        getIPC = collectIpcDiagnostics,
-        getQuotas = function()
-            local out = { global = QuotaManager.snapshotGlobal(), processes = {} }
-            for _, pid in ipairs(SCHED.procOrder) do
-                local p = SCHED.procs[pid]
-                if p then
-                    out.processes[#out.processes + 1] = {
-                        pid = p.pid, name = p.name, quota = QuotaManager.snapshot(p.quotaState),
-                    }
-                end
-            end
-            return out
-        end,
-        getMetrics = collectSystemMetrics,
-        getRecovery = function() return vfs and vfs.recoveryStatus() or {} end,
+        atomicSection = function(callback) return callback() end,
     })
-    klog("INFO", "VFS", "Mounted /, /tmp, /proc, /dev")
-end
-
-initVFS()
-
--- Auto-mount discuri deja inserate in drive-uri la boot
-if host.peripheral then
-    for name, dev in pairs(HAL.devices) do
-        if dev.category == "storage" then
-            local ok, mountPath = pcall(host.peripheral.call, name, "getMountPath")
-            if ok and type(mountPath) == "string" and #mountPath > 0 then
-                vfs.mountHostSubdir("/mnt/" .. name, mountPath)
-                klog("INFO", "VFS", "Boot-mounted disk " .. name .. " at /mnt/" .. name)
-            end
-        end
-    end
-end
-
--- Recover interrupted host-filesystem replacements after all boot-time disk
--- mounts are known. Recovery is bounded and never overwrites an existing file.
-local recoveryOk, recoveryReport = pcall(vfs.recover, { maxEntries = 4096, maxDepth = 24 })
 if recoveryOk and type(recoveryReport) == "table" then
     klog("INFO", "VFS", string.format(
         "Recovery scan: scanned=%d restored=%d preserved=%d ambiguous=%d failed=%d incomplete=%s",
@@ -3749,15 +1863,15 @@ if recoveryOk and type(recoveryReport) == "table" then
         klog("WARN", "VFS", string.format("Recovery %s: %s (%s)",
             tostring(issue.kind), tostring(issue.path), tostring(issue.detail)))
     end
+    if recoveryReport.failed == 0 and recoveryReport.incomplete == false then
+        StorageMounts.markAllRecovered()
+    end
 else
     klog("WARN", "VFS", "Recovery scan failed: " .. tostring(recoveryReport))
 end
 
 bootPrint("KERN", KERNEL_VERSION .. " kernel ready. Spawning PID 1...", 8192)
 
--- =========================================================================
--- 13. Lansare PID 1 & Bucla Principala
--- =========================================================================
 local pid1, initErr = spawnProcess("init", "/sys/init.lua", {
     priority = PRIORITY.REALTIME,
     caps = { root = true, display = true, hw = true, mount = true, net = true, signal = true, power = true },
@@ -3810,6 +1924,7 @@ local function scheduleOrphanRetry()
     end
 end
 scheduleOrphanRetry()
+SCHED_METRICS.recoveryWakeQueued = false
 
 while running do
     local steps = 0
@@ -3839,6 +1954,13 @@ while running do
                     enqueueReady(proc)
                 end
             else
+                for wakeIndex = 1, #proc.pendingWakeups do
+                    local wakeup = proc.pendingWakeups[wakeIndex]
+                    local event = wakeup and not wakeup.internal and wakeup.event or nil
+                    if event and event[1] == "timer" then
+                        TimerManager.markWakeQueued(proc, event[2], false)
+                    end
+                end
                 proc.pendingWakeups = {}
                 proc.queuedInternal = {}
                 proc.readySince = nil
@@ -3848,9 +1970,22 @@ while running do
 
     if not running then break end
 
+    -- Run one bounded storage recovery slice after normal process scheduling.
+    -- A private recovery coroutine yields after each batch; queueing this internal
+    -- event guarantees progress even when no external hardware events arrive.
+    SCHED_METRICS.recoveryStepOK, SCHED_METRICS.recoveryStepErr =
+        pcall(StorageMounts.stepRecoveries, 1)
+    if not SCHED_METRICS.recoveryStepOK then
+        klog("ERROR", "VFS", "Storage recovery worker failed: " .. tostring(SCHED_METRICS.recoveryStepErr))
+    elseif StorageMounts.hasPendingRecoveries() and not SCHED_METRICS.recoveryWakeQueued then
+        SCHED_METRICS.recoveryWakeQueued = true
+        host.os.queueEvent("__k_recovery_step")
+    end
+
     local ev = table.pack(coroutine.yield())
     local evName = ev[1]
-    SCHED.totalEvents = SCHED.totalEvents + 1
+    if evName == "__k_recovery_step" then SCHED_METRICS.recoveryWakeQueued = false end
+    SCHED_METRICS.totalEvents = SCHED_METRICS.totalEvents + 1
     if evName == "timer" then
         if orphanRetryTimerId ~= nil and ev[2] == orphanRetryTimerId then
             orphanRetryTimerId = nil
@@ -3864,95 +1999,87 @@ while running do
             end
             scheduleOrphanRetry()
         end
-        local timerOwner = TIMER_OWNERS[ev[2]]
+        local timerOwner = TimerManager.observeExpiry(
+            ev[2], IPCManager.getMessageBoundary(), ProcessCatalog.getExitSequenceBoundary())
         if timerOwner then
-            -- Host timer events are authoritative. Remember actual expiry even
-            -- if the owner is stopped or currently waiting for another filter.
-            timerOwner.record.fired = true
-            timerOwner.record.wakeQueued = false
+            local ownerProc = timerOwner.proc
+            local rpcRequestId = timerOwner.rpcRequestId
+            if ownerProc and rpcRequestId ~= nil then
+                IPCManager.expireRpcForTimer(ownerProc, ev[2])
+            end
+            if ownerProc and timerOwner.rpcManaged == true and TimerManager.has(ownerProc, ev[2]) then
+                local released, releaseErr
+                if type(rpcRequestId) == "number" then
+                    released, releaseErr = IPCManager.releaseRpcTimer(rpcRequestId, "timer fired")
+                else
+                    released, releaseErr = TimerManager.release(ownerProc, ev[2], "timer fired")
+                end
+                if not released then
+                    klog("WARN", "IPC", "RPC timer cleanup deferred for timer "
+                        .. tostring(ev[2]) .. ": " .. tostring(releaseErr))
+                end
+            end
+
+            local expectedPipe = timerOwner.pipeRead
+            if ownerProc and expectedPipe and PIPES.valid[expectedPipe]
+                and TimerManager.has(ownerProc, ev[2]) then
+                TimerManager.setField(ownerProc, ev[2], "pipeSnapshot", {
+                    pipe = expectedPipe,
+                    totalWritten = expectedPipe.totalWritten or 0,
+                    closed = expectedPipe.closed == true,
+                    broken = expectedPipe.broken == true,
+                })
+            elseif ownerProc and TimerManager.has(ownerProc, ev[2]) then
+                TimerManager.setField(ownerProc, ev[2], "pipeSnapshot", nil)
+            end
+
+            if not ownerProc or ownerProc.state == "dead" then
+                TimerManager.detachDeadOwner(ev[2], ownerProc)
+            end
         end
     end
 
     if evName == "__k_power" then
         break
     elseif evName == "__k_yield" then
-        -- Internal cooperative yield; never forward it to user processes.
     else
         if evName == "peripheral" then
-            local side = ev[2]
-            if host.peripheral and host.peripheral.isPresent(side) then
-                local ok, dev = pcall(classifyPeripheral, side)
-                if ok and dev then
-                    HAL.devices[side] = dev
-                    klog("INFO", "HAL", "Attached: " .. side .. " (" .. dev.type .. ")")
-                    if dev.category == "storage" then
-                        local mok, mountPath = pcall(host.peripheral.call, side, "getMountPath")
-                        if mok and type(mountPath) == "string" and #mountPath > 0 then
-                            vfs.mountHostSubdir("/mnt/" .. side, mountPath)
-                            klog("INFO", "VFS", "Auto-mounted disk " .. side .. " at /mnt/" .. side)
-                            local rok, rreport = pcall(vfs.recover, "/mnt/" .. side,
-                                { maxEntries = 4096, maxDepth = 24 })
-                            if rok and type(rreport) == "table" and rreport.restored > 0 then
-                                klog("INFO", "VFS", "Recovered " .. rreport.restored .. " file(s) on /mnt/" .. side)
-                            elseif not rok then
-                                klog("WARN", "VFS", "Disk recovery failed on " .. side .. ": " .. tostring(rreport))
-                            end
-                        end
-                    end
-                    ipcPublish(0, "hal.attached", dev)
-                end
+            local called, handled, status, detail = pcall(
+                PeripheralEventHandler.attach, ev[2])
+            if not called then
+                klog("ERROR", "HAL", "Peripheral attach handler failed: " .. tostring(handled))
+            elseif handled ~= true and status ~= "peripheral-not-present" then
+                klog("WARN", "HAL", "Peripheral attach ignored: "
+                    .. tostring(status) .. (detail and (" (" .. tostring(detail) .. ")") or ""))
             end
         elseif evName == "peripheral_detach" then
-            local side = ev[2]
-            local old = HAL.devices[side]
-            local detachedOwner = HAL.claims[side]
-            HAL.devices[side] = nil
-            HAL.claims[side] = nil
-            if detachedOwner ~= nil then
-                ipcPublish(0, "hal.released", { name = side, owner = detachedOwner, reason = "detached" })
+            local called, handled, status, detail = pcall(
+                PeripheralEventHandler.detach, ev[2])
+            if not called then
+                klog("ERROR", "HAL", "Peripheral detach handler failed: " .. tostring(handled))
+            elseif handled ~= true then
+                klog("WARN", "HAL", "Peripheral detach ignored: "
+                    .. tostring(status) .. (detail and (" (" .. tostring(detail) .. ")") or ""))
             end
-            if old and old.category == "storage" then
-                if vfs.unmount("/mnt/" .. side) then
-                    klog("INFO", "VFS", "Unmounted detached drive /mnt/" .. side)
-                end
-            end
-            klog("INFO", "HAL", "Detached: " .. side)
-            ipcPublish(0, "hal.detached", old or { name = side })
         elseif evName == "disk" then
             local side = ev[2]
             if host.peripheral and host.peripheral.isPresent(side) then
-                local ok, mountPath = pcall(host.peripheral.call, side, "getMountPath")
-                if ok and type(mountPath) == "string" and #mountPath > 0 then
-                    vfs.mountHostSubdir("/mnt/" .. side, mountPath)
-                    klog("INFO", "VFS", "Auto-mounted disk " .. side .. " at /mnt/" .. side)
-                    local rok, rreport = pcall(vfs.recover, "/mnt/" .. side,
-                        { maxEntries = 4096, maxDepth = 24 })
-                    if rok and type(rreport) == "table" and rreport.restored > 0 then
-                        klog("INFO", "VFS", "Recovered " .. rreport.restored .. " file(s) on /mnt/" .. side)
-                    elseif not rok then
-                        klog("WARN", "VFS", "Disk recovery failed on " .. side .. ": " .. tostring(rreport))
-                    end
-                end
+                StorageMounts.mount(side, { reason = "disk insert", recover = true })
             end
         elseif evName == "disk_eject" then
             local side = ev[2]
-            vfs.unmount("/mnt/" .. side)
-            klog("INFO", "VFS", "Unmounted /mnt/" .. side)
+            StorageMounts.unmount(side, "disk eject")
         end
 
         local eventRule = EventPolicy.classify(evName)
         if eventRule then
             if eventRule.mode == "capability" then
-                local snapshot = shallowCopy(SCHED.procOrder)
+                local snapshot = ProcessCatalog.listActive()
                 for i = 1, #snapshot do
-                    local proc = SCHED.procs[snapshot[i]]
+                    local proc = snapshot[i]
                     if proc and proc.state == "waiting"
                         and EventPolicy.canReceive(proc.caps, evName)
                         and processMatchesFilter(proc, evName, false) then
-                        -- Host events may contain mutable payload tables (for
-                        -- example modem_message/rednet_message). Give each
-                        -- recipient an independent, bounded snapshot so one
-                        -- process cannot mutate another process's event data.
                         local eventCopy, eventCopyErr = IpcUtils.copyPayload(ev)
                         if eventCopy then
                             enqueueExternalWakeup(proc, eventCopy)
@@ -3965,16 +2092,12 @@ while running do
                 end
             elseif eventRule.mode == "owned" then
                 if eventRule.family == "timer" then
-                    local timerOwner = TIMER_OWNERS[ev[2]]
-                    if timerOwner and timerOwner.proc then
-                        queueExpiredProcessTimers(timerOwner.proc)
-                    end
+                    local timerOwnerProc = TimerManager.getOwnerProcess(ev[2])
+                    if timerOwnerProc then queueExpiredProcessTimers(timerOwnerProc) end
                 else
                     routeOwnedHostEvent(ev, eventRule)
                 end
             elseif eventRule.mode == "kernel" then
-                -- The kernel handled these events above. Never broadcast the
-                -- original host notification to userspace processes.
             end
         end
     end

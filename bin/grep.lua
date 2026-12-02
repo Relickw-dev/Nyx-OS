@@ -48,7 +48,13 @@ local hadError = false
 local stopOutput = false
 
 local function safeWrite(fn, ...)
-    local ok, err = fn(...)
+    local callOK, ok, err = pcall(fn, ...)
+    if not callOK then
+        stopOutput = true
+        sys.io.err("grep: write error: " .. tostring(ok))
+        hadError = true
+        return false
+    end
     if ok == false then
         stopOutput = true
         if err ~= "Broken pipe" then
@@ -65,8 +71,24 @@ local function scanSource(readLineFn, label)
     local fileMatches = 0
 
     while not stopOutput do
-        local line = readLineFn()
-        if line == nil then break end
+        local readOK, line, readErr = pcall(readLineFn)
+        if not readOK then
+            sys.io.err("grep: " .. tostring(label or "stdin") .. ": read error: " .. tostring(line))
+            hadError = true
+            break
+        end
+        if line == nil then
+            if readErr ~= nil then
+                sys.io.err("grep: " .. tostring(label or "stdin") .. ": read error: " .. tostring(readErr))
+                hadError = true
+            end
+            break
+        end
+        if type(line) ~= "string" then
+            sys.io.err("grep: " .. tostring(label or "stdin") .. ": read() returned " .. type(line))
+            hadError = true
+            break
+        end
         line = line:gsub("\r$", "")
         lineNo = lineNo + 1
 
@@ -114,7 +136,12 @@ if #files > 0 then
                 hadError = true
             else
                 scanSource(function() return h.readLine() end, path)
-                h.close()
+                local closeOK, closeResult, closeErr = pcall(function() return h.close() end)
+                if not closeOK or closeResult == false then
+                    sys.io.err("grep: " .. path .. ": close error: "
+                        .. tostring(closeOK and closeErr or closeResult))
+                    hadError = true
+                end
             end
         end
     end

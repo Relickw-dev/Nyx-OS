@@ -1,6 +1,5 @@
 -- /boot/registry_manager.lua | Bounded Service Registry API Validation v0.3.1
--- Validates service names and creates bounded, immutable API snapshots.
--- Ownership and quota accounting remain in the kernel syscall layer.
+-- NYXOS-FILE id=registry_manager kind=factory abi=2 build=nyxos-0.5.23
 
 return function(options)
     options = options or {}
@@ -25,9 +24,6 @@ return function(options)
     end
 
     local frozenProxies = setmetatable({}, { __mode = "k" })
-    -- Reserved names are bound to manifest service identities, not transient PIDs.
-    -- Core service names are reserved before PID 1 publishes manifest providers.
-    -- This prevents a userspace manifest from impersonating the supervisor API.
     local reservedProviders = { supervisor = "__nyx_kernel__" }
     local nextTable = next
     local getTableMetatable = getmetatable
@@ -43,6 +39,196 @@ return function(options)
     end
 
     local Manager = {}
+    local entries = {}
+    local quotaManager = options.quotaManager
+
+    local function copyMethodList(methods)
+        if methods == nil then return nil, "RPC methods must be a non-empty contiguous array" end
+        if typeOf(methods) ~= "table" or getTableMetatable(methods) ~= nil then
+            return nil, "RPC methods must be a plain array"
+        end
+
+        local count, maximum = 0, 0
+        for key in next, methods do
+            if typeOf(key) ~= "number" or key < 1 or key % 1 ~= 0 then
+                return nil, "RPC methods must be a contiguous array"
+            end
+            count = count + 1
+            if count > 32 then return nil, "RPC method list exceeds 32 methods" end
+            if key > maximum then maximum = key end
+        end
+        if count == 0 then return nil, "RPC method list must not be empty" end
+        if maximum ~= count then return nil, "RPC methods must be a contiguous array" end
+
+        local copy, methodSet = {}, {}
+        for index = 1, count do
+            local method = methods[index]
+            if typeOf(method) ~= "string" or #method == 0 or #method > 64
+                or not method:match("^[A-Za-z][A-Za-z0-9_]*$") then
+                return nil, "Invalid RPC method name at index " .. tostring(index)
+            end
+            if methodSet[method] then return nil, "Duplicate RPC method: " .. method end
+            copy[index] = method
+            methodSet[method] = true
+        end
+        return copy, methodSet
+    end
+
+    local function descriptor(entry, includeMethods)
+        if not entry then return nil end
+        local out = {
+            owner = entry.owner,
+            serviceName = entry.serviceName,
+            mode = entry.mode,
+        }
+        if includeMethods and entry.methods then
+            local methods = {}
+            for i = 1, #entry.methods do methods[i] = entry.methods[i] end
+            out.methods = methods
+        end
+        return out
+    end
+
+    local function releaseLease(lease)
+        if not lease or lease.active ~= true then return true end
+        local ok, err = quotaManager.release(lease)
+        if not ok and lease.active then return false, err end
+        return true
+    end
+
+    function Manager.validateRpcMethods(methods)
+        local copy, methodSet = copyMethodList(methods)
+        if not copy then return nil, methodSet end
+        return copy, methodSet
+    end
+
+    function Manager.getApi(name)
+        local entry = entries[name]
+        return entry and entry.api or nil
+    end
+
+    function Manager.getDescriptor(name)
+        local out = descriptor(entries[name], true)
+        if out then out.name = name end
+        return out
+    end
+
+    function Manager.getOwner(name)
+        local entry = entries[name]
+        if not entry then return nil end
+        return entry.owner, entry.serviceName
+    end
+
+    function Manager.resolveRpcTarget(name, method)
+        local entry = entries[name]
+        if not entry then return nil, "unknown" end
+        if entry.mode ~= "rpc" then return nil, "not_rpc" end
+        if typeOf(method) ~= "string" or not entry.methodSet or entry.methodSet[method] ~= true then
+            return nil, "method_not_exported"
+        end
+        return entry.owner
+    end
+
+    function Manager.canRegister(name, proc, isRoot)
+        local validName, nameErr = Manager.validateName(name)
+        if not validName then return false, nameErr end
+        if type(proc) ~= "table" or type(proc.pid) ~= "number"
+            or type(proc.quotaState) ~= "table" then
+            return false, "Invalid registry registration process"
+        end
+        local providerAllowed, providerErr = Manager.validateProviderRegistration(
+            name, proc.serviceName, isRoot == true)
+        if not providerAllowed then return false, providerErr end
+        local existing = entries[name]
+        if existing and existing.owner ~= proc.pid and isRoot ~= true then
+            return false, "Service '" .. name .. "' is owned by PID " .. tostring(existing.owner)
+        end
+        return true, descriptor(existing, false)
+    end
+
+    function Manager.commit(name, entry, proc, isRoot)
+        local allowed, allowDetail = Manager.canRegister(name, proc, isRoot)
+        if not allowed then return false, allowDetail end
+        if type(entry) ~= "table" or (typeOf(entry.api) ~= "table" and typeOf(entry.api) ~= "function") then
+            return false, "Invalid registry entry API"
+        end
+
+        local mode = entry.mode or "shared"
+        if mode ~= "shared" and mode ~= "rpc" then
+            return false, "Invalid registry entry mode"
+        end
+        local methods, methodSet
+        if mode == "rpc" then
+            local methodErr
+            methods, methodErr = copyMethodList(entry.methods)
+            if not methods then return false, methodErr or "Invalid RPC method list" end
+            methodSet = {}
+            for i = 1, #methods do methodSet[methods[i]] = true end
+        end
+
+        if type(quotaManager) ~= "table" or type(quotaManager.acquire) ~= "function"
+            or type(quotaManager.release) ~= "function" then
+            return false, "Registry manager has no quota manager"
+        end
+
+        local existing = entries[name]
+        local lease = existing and existing.owner == proc.pid and existing.quotaLease or nil
+        if not lease or lease.active ~= true then
+            local quotaErr
+            lease, quotaErr = quotaManager.acquire(proc.quotaState, "registry_entries", 1)
+            if not lease then return false, quotaErr or "Service registry quota exceeded" end
+        end
+
+        local committed = {
+            api = entry.api,
+            mode = mode,
+            methods = methods,
+            methodSet = methodSet,
+            owner = proc.pid,
+            serviceName = proc.serviceName,
+            quotaLease = lease,
+        }
+        entries[name] = committed
+
+        if existing and existing.quotaLease ~= lease then
+            releaseLease(existing.quotaLease)
+        end
+        return true, descriptor(existing, false)
+    end
+
+    function Manager.remove(name, pid, isRoot)
+        local entry = entries[name]
+        if not entry or (entry.owner ~= pid and isRoot ~= true) then return false end
+        entries[name] = nil
+        releaseLease(entry.quotaLease)
+        return true
+    end
+
+    function Manager.removeOwned(pid)
+        local removed = 0
+        for name, entry in pairs(entries) do
+            if entry.owner == pid then
+                entries[name] = nil
+                releaseLease(entry.quotaLease)
+                removed = removed + 1
+            end
+        end
+        return removed
+    end
+
+    function Manager.listEntries()
+        local out = {}
+        for name, entry in pairs(entries) do
+            out[#out + 1] = {
+                name = name,
+                owner = entry.owner,
+                serviceName = entry.serviceName,
+                mode = entry.mode,
+            }
+        end
+        table.sort(out, function(a, b) return a.name < b.name end)
+        return out
+    end
 
     function Manager.validateName(name)
         if typeOf(name) ~= "string" or #name == 0 then
@@ -57,8 +243,6 @@ return function(options)
         return true
     end
 
-    -- Called by the privileged supervisor before it starts manifest services.
-    -- The kernel remains responsible for enforcing root authorization.
     function Manager.reserveProvider(name, serviceName)
         local validName, nameErr = Manager.validateName(name)
         if not validName then return false, nameErr end
@@ -129,8 +313,6 @@ return function(options)
                 protectedError("Service API contains unsupported value type: " .. valueType, 0)
             end
 
-            -- Re-exporting an API already frozen by this manager is safe and
-            -- avoids treating its intentionally hidden backing table as empty.
             if frozenProxies[value] then return value end
             if seen[value] then return seen[value] end
             if depth > maxDepth then

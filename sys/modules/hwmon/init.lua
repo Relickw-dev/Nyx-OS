@@ -1,7 +1,4 @@
 -- /sys/modules/hwmon/init.lua | Peripheral Health Monitor v0.5.0
--- Tracks HAL inventory, ownership, bounded history, and safe HAL probes.
--- Device access remains inside the kernel HAL; this service only consumes
--- its read-only inventory and the narrowly scoped hw_diag syscall.
 
 local sys = ...
 local SERVICE_NAME = "hwmon"
@@ -89,10 +86,6 @@ local function updateInventory()
     inventoryCount = #list
     inventoryTruncated = inventoryCount > MAX_DEVICES
 
-    -- Keep already tracked devices in the selected set before admitting new
-    -- names. HAL inventory is sorted, so selecting its first N entries on
-    -- every scan would otherwise make a newly attached low-sorting name evict
-    -- the previous last entry and create false detach/attach history.
     local availableByName, availableOrder = {}, {}
     for _, device in ipairs(list) do
         if type(device) == "table" and type(device.name) == "string"
@@ -155,9 +148,6 @@ local function updateInventory()
                 previousMedia[name] = nil
             end
         elseif owner ~= nil then
-            -- A service may start after a process has already claimed a
-            -- device. Reflect that ownership immediately, even when the
-            -- first diagnostic batch has not reached this row yet.
             row.health = "claimed"
             row.probeStatus = "claimed"
         end

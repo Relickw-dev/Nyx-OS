@@ -12,6 +12,15 @@ local paths = {
     nestedTick = dir .. "/nested-tick.lua",
     nestedMarker = dir .. "/nested-marker",
     nestedResult = dir .. "/nested-result",
+    callbackHog = dir .. "/callback-hog.lua",
+    callbackTick = dir .. "/callback-tick.lua",
+    sourceHog = dir .. "/source-hog.lua",
+    sourceTick = dir .. "/source-tick.lua",
+    sourceMarker = dir .. "/source-marker",
+    sourceResult = dir .. "/source-result",
+    delegatedParent = dir .. "/delegated-parent.lua",
+    delegatedLeaf = dir .. "/delegated-leaf.lua",
+    delegatedTicker = dir .. "/delegated-ticker.lua",
 }
 
 local children = {}
@@ -221,6 +230,223 @@ local ok, err = xpcall(function()
         paths.nestedMarker,
         paths.nestedResult
     )
+
+    writeHelper(paths.callbackHog, [[
+        local s = ...
+        s.io.write("invoke custom stdout callback")
+        s.proc.exit(0)
+    ]])
+    writeHelper(paths.callbackTick, [[
+        local s = ...
+        s.io.write("ticker")
+        s.proc.exit(0)
+    ]])
+
+    local callbackState = {
+        callbackStarted = false,
+        siblingRan = false,
+        callbackReturned = false,
+        callbackPreempted = false,
+        callbackIterations = 0,
+    }
+
+    local helperChunk = assert(load([[
+        return function()
+            callbackState.callbackStarted = true
+            for i = 1, 250000 do
+                callbackState.callbackIterations = i
+                if callbackState.siblingRan then
+                    callbackState.callbackPreempted = true
+                    break
+                end
+            end
+            callbackState.callbackReturned = true
+            return true
+        end
+    ]], "@/tmp/nyx-watchdog-helper.lua", "t", {
+        callbackState = callbackState,
+    }))
+    local callbackHelper = helperChunk()
+    local callbackChunk = assert(load([[
+        local helper = callbackHelper
+        return function()
+            return helper()
+        end
+    ]], "@/tmp/nyx-watchdog-callback.lua", "t", {
+        callbackHelper = callbackHelper,
+    }))
+
+    local callbackWriter = {
+        write = callbackChunk(),
+    }
+    local tickerWriter = {
+        write = function()
+            for _ = 1, 250000 do
+                if callbackState.callbackStarted then
+                    callbackState.siblingRan = true
+                    break
+                end
+            end
+            return true
+        end,
+    }
+
+    local callbackPid, callbackSpawnErr = sys.proc.spawn(
+        "watchdog_callback_hog", paths.callbackHog,
+        { caps = {}, io = { stdout = callbackWriter } })
+    assert(callbackPid, tostring(callbackSpawnErr))
+    children[#children + 1] = callbackPid
+
+    local tickerPid, tickerSpawnErr = sys.proc.spawn(
+        "watchdog_callback_ticker", paths.callbackTick,
+        { caps = {}, io = { stdout = tickerWriter } })
+    assert(tickerPid, tostring(tickerSpawnErr))
+    children[#children + 1] = tickerPid
+
+    local callbackOK, callbackCode, callbackErr = sys.proc.wait(callbackPid, 4)
+    local tickerOK, tickerCode, tickerErr = sys.proc.wait(tickerPid, 4)
+
+    check(246,
+        callbackOK == true and callbackCode == 0,
+        callbackErr)
+    check(249,
+        tickerOK == true and tickerCode == 0,
+        tickerErr)
+    check(252,
+        callbackState.callbackStarted and callbackState.siblingRan
+            and callbackState.callbackReturned and callbackState.callbackPreempted
+            and callbackState.callbackIterations > 0,
+        "stream callback was not preempted before return")
+
+    writeHelper(paths.sourceHog, [=[
+        local s, tickerPid, marker, result, chunkName = ...
+        local loaded = assert(load([[
+            local s, tickerPid, marker, result = ...
+            s.ipc.send(tickerPid, "source-hog-started", true)
+            local sum = 0
+            for i = 1, 250000 do sum = sum + i end
+            local h = assert(s.fs.open(result, "w"))
+            h.write(s.fs.exists(marker) and "preempted" or "not-preempted")
+            h.close()
+        ]], chunkName, "t"))
+        loaded(s, tickerPid, marker, result)
+        s.proc.exit(0)
+    ]=])
+    writeHelper(paths.sourceTick, [[
+        local s, marker = ...
+        local message = s.ipc.recv(4, "source-hog-started")
+        if not message then s.proc.exit(1) end
+        local h = assert(s.fs.open(marker, "w"))
+        h.write("ok")
+        h.close()
+        s.proc.exit(0)
+    ]])
+
+    local function runSourcePreemptionTest(testName, chunkName, checkId)
+        if sys.fs.exists(paths.sourceMarker) then sys.fs.delete(paths.sourceMarker) end
+        if sys.fs.exists(paths.sourceResult) then sys.fs.delete(paths.sourceResult) end
+
+        local sourceTickerPid = spawn("watchdog_" .. testName .. "_ticker", paths.sourceTick, {
+            paths.sourceMarker,
+        })
+        local sourceHogPid = spawn("watchdog_" .. testName .. "_hog", paths.sourceHog, {
+            sourceTickerPid, paths.sourceMarker, paths.sourceResult, chunkName,
+        })
+        local sourceHogOK, sourceHogCode, sourceHogErr =
+            sys.proc.wait(sourceHogPid, 4)
+        local sourceTickerOK, sourceTickerCode, sourceTickerErr =
+            sys.proc.wait(sourceTickerPid, 4)
+        local sourceResult = readFile(paths.sourceResult)
+        local sourceMarker = readFile(paths.sourceMarker)
+        check(checkId,
+            sourceHogOK == true and sourceHogCode == 0
+            and sourceTickerOK == true and sourceTickerCode == 0,
+            sourceHogErr or sourceTickerErr)
+        check(checkId + 3,
+            sourceResult == "preempted" and sourceMarker == "ok",
+            testName .. " source frame prevented watchdog preemption: " .. tostring(sourceResult))
+    end
+
+    runSourcePreemptionTest("kernel-source", "@/boot/kernel.lua", 255)
+    runSourcePreemptionTest("tty-source", "@/sys/modules/tty/init.lua", 270)
+    runSourcePreemptionTest("vfs-source", "@/sys/vfs/init.lua", 276)
+
+    writeHelper(paths.delegatedLeaf, [[
+        local s = ...
+        s.io.write("delegated through parent sys.io")
+        s.proc.exit(0)
+    ]])
+    writeHelper(paths.delegatedParent, [[
+        local s, leafPath = ...
+        local child, childErr = s.proc.spawn("watchdog_delegated_leaf", leafPath, {
+            caps = {},
+            io = { stdout = { write = s.io.write } },
+        })
+        if not child then
+            s.io.err(childErr)
+            s.proc.exit(10)
+        end
+        local ok, code, waitErr = s.proc.wait(child, 4)
+        s.proc.exit(ok and code == 0 and 0 or 11)
+    ]])
+
+    local delegatedState = {
+        callbackStarted = false,
+        siblingRan = false,
+        callbackReturned = false,
+        callbackPreempted = false,
+        callbackIterations = 0,
+    }
+    local delegatedWriter = {
+        write = function()
+            delegatedState.callbackStarted = true
+            for i = 1, 250000 do
+                delegatedState.callbackIterations = i
+                if delegatedState.siblingRan then
+                    delegatedState.callbackPreempted = true
+                    break
+                end
+            end
+            delegatedState.callbackReturned = true
+            return true
+        end,
+    }
+    local delegatedTickerWriter = {
+        write = function()
+            for _ = 1, 250000 do
+                if delegatedState.callbackStarted then
+                    delegatedState.siblingRan = true
+                    break
+                end
+            end
+            return true
+        end,
+    }
+
+    local delegatedParentPid, delegatedParentErr = sys.proc.spawn(
+        "watchdog_delegated_parent", paths.delegatedParent,
+        { caps = {}, args = { paths.delegatedLeaf }, io = { stdout = delegatedWriter } })
+    assert(delegatedParentPid, tostring(delegatedParentErr))
+    children[#children + 1] = delegatedParentPid
+    local delegatedTickerPid, delegatedTickerErr = sys.proc.spawn(
+        "watchdog_delegated_ticker", paths.callbackTick,
+        { caps = {}, io = { stdout = delegatedTickerWriter } })
+    assert(delegatedTickerPid, tostring(delegatedTickerErr))
+    children[#children + 1] = delegatedTickerPid
+
+    local delegatedParentOK, delegatedParentCode, delegatedParentWaitErr =
+        sys.proc.wait(delegatedParentPid, 4)
+    local delegatedTickerOK, delegatedTickerCode, delegatedTickerWaitErr =
+        sys.proc.wait(delegatedTickerPid, 4)
+    check(261,
+        delegatedParentOK == true and delegatedParentCode == 0
+        and delegatedTickerOK == true and delegatedTickerCode == 0,
+        delegatedParentWaitErr or delegatedTickerWaitErr)
+    check(264,
+        delegatedState.callbackStarted and delegatedState.siblingRan
+            and delegatedState.callbackReturned and delegatedState.callbackPreempted
+            and delegatedState.callbackIterations > 0,
+        "delegated sys.io callback was tracked against its creator instead of the executing coroutine")
 
 end, function(e)
     return tostring(e)

@@ -1,12 +1,34 @@
 -- /bin/top.lua | NyxOS Live Process Monitor v0.3.0
--- Reference application using the shared NyxOS console UI library.
 
 local sys = ...
 local fmt = sys.lib.require("fmt")
 local uiLibrary = sys.lib.require("ui")
+local keymapLoaded, keymapLibrary = pcall(sys.lib.require, "keymap")
+if not keymapLoaded or type(keymapLibrary) ~= "table" or keymapLibrary.apiVersion ~= 1
+    or type(keymapLibrary.create) ~= "function" then
+    sys.io.err("top: shared keymap engine unavailable: " .. tostring(keymapLibrary))
+    sys.proc.exit(1)
+    return
+end
 local tty = sys.registry.get("tty")
 local me = sys.proc.self()
 local ttyId = me.tty or 1
+local keys = sys.keys or {}
+local keymap, keymapErr = keymapLibrary.create(keys, {
+    profile = "base",
+    contexts = { "browse" },
+    bindings = {
+        { id = "top.quit.legacy.lower", action = "app.quit", input = "char", value = "q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Quit top", hint = "q" },
+        { id = "top.quit.legacy.upper", action = "app.quit", input = "char", value = "Q",
+            contexts = { "browse" }, repeatPolicy = "repeatable", description = "Quit top", hint = "Q" },
+    },
+})
+if not keymap then
+    sys.io.err("top: keymap initialization failed: " .. tostring(keymapErr))
+    sys.proc.exit(1)
+    return
+end
 
 if not tty then
     sys.io.err("top: TTY service unavailable")
@@ -17,14 +39,30 @@ end
 local REFRESH_INTERVAL = 1.0
 local enteredAlt = false
 local ui = nil
+local uiTheme = nil
 
 sys.proc.trap(sys.signals.SIGINT, true)
 sys.ipc.subscribe("tty.ready")
 
 local function bindUi()
+    if uiLibrary.apiVersion ~= 1 then
+        return false, "incompatible shared UI library API: expected version 1"
+    end
     local instance, err = uiLibrary.create(tty, ttyId)
     if not instance then return false, err end
+    local requiredMethods = { "beginFrame", "drawCommandBar", "drawTable", "getSize", "getTheme" }
+    for _, methodName in ipairs(requiredMethods) do
+        if type(instance[methodName]) ~= "function" then
+            return false, "shared UI API v1 is missing " .. methodName .. "()"
+        end
+    end
     ui = instance
+    uiTheme = ui:getTheme()
+    if type(uiTheme) ~= "table" then
+        ui = nil
+        uiTheme = nil
+        return false, "shared UI returned an invalid theme"
+    end
     return true
 end
 
@@ -34,8 +72,6 @@ local function attachScreen()
     else
         enteredAlt = false
     end
-    if not enteredAlt then tty.clear(ttyId) end
-    if ui then ui:setCursorBlink(false) end
 end
 
 local function reattachTTY()
@@ -58,7 +94,6 @@ local function buildProcessRows(processes)
             resumes = process.resumes or 0,
             slice = process.maxSliceMs or 0,
             name = process.name or "?",
-            fg = process.state == "stopped" and "e" or "0",
         }
     end
     return rows
@@ -74,9 +109,18 @@ local PROCESS_COLUMNS = {
     { key = "name", label = "NAME", width = 12, minWidth = 4, flex = 1, shrinkPriority = 6 },
 }
 
+local function requireUiSuccess(operation, ok, detail)
+    if ok ~= true then
+        error(operation .. " failed: " .. tostring(detail or "unknown UI error"))
+    end
+end
+
 local function render()
     if not tty or not ui then return end
-    local width, height = ui:getSize()
+    local width, height, sizeErr = ui:getSize()
+    if not width or not height then
+        error("getSize failed: " .. tostring(sizeErr or "invalid TTY dimensions"))
+    end
     width = math.max(1, width)
     height = math.max(1, height)
 
@@ -93,14 +137,35 @@ local function render()
     local subtitle = string.format("UP %s  P:%d  L:%d  HW:%d",
         uptime, #processes, #locks, #devices)
 
-    ui:beginFrame("NYXOS TOP", subtitle)
+    local frameOK, frameErr = ui:beginFrame("TOP", subtitle)
+    requireUiSuccess("beginFrame", frameOK, frameErr)
+
     local rows = buildProcessRows(processes)
-    ui:drawTable(2, PROCESS_COLUMNS, rows, {
+    local drawnRows, drawErr = ui:drawTable(2, PROCESS_COLUMNS, rows, {
         maxRows = math.max(0, height - 2),
         emptyText = "No processes are currently registered.",
-        headerStyle = { fg = "4", bg = "f" },
+        rowStyle = function(source)
+            local foreground = source and source.state == "stopped"
+                and uiTheme.errorForeground or uiTheme.foreground
+            return { fg = foreground, bg = uiTheme.background }
+        end,
     })
-    ui:drawFooter("[q] Exit | Auto refresh: 1.0s")
+    if type(drawnRows) ~= "number" or drawnRows < 0 then
+        error("drawTable failed: " .. tostring(drawErr or drawnRows or "unknown UI error"))
+    end
+
+    local footerOK, footerErr = ui:drawCommandBar(height, {
+        {
+            id = "quit", action = "app.quit", label = "Quit",
+            shortcut = keymap:getHint("app.quit") or "q",
+            compactLabel = "Quit", priority = 100,
+        },
+        {
+            id = "refresh-status", label = "Auto refresh 1s", compactLabel = "Refresh 1s",
+            static = true, priority = 10,
+        },
+    })
+    requireUiSuccess("drawCommandBar", footerOK, footerErr)
 end
 
 local okBind, bindErr = bindUi()
@@ -134,9 +199,11 @@ local okRun, runErr = xpcall(function()
                     local payload = message.payload
                     if payload.ev == "term_resize" then
                         render()
-                    elseif payload.ev == "char" and type(payload.p1) == "string"
-                        and payload.p1:lower() == "q" then
-                        break
+                    else
+                        local status, action = keymap:resolve(payload, { shiftFallback = true })
+                        if status == "matched" and action.id == "app.quit" then
+                            break
+                        end
                     end
                 end
             elseif err == "timeout" then

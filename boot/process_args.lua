@@ -1,5 +1,5 @@
 -- /boot/process_args.lua | Validated process argument snapshots.
--- Process args carry data only. Explicit I/O/resource delegation uses spawn options.
+-- NYXOS-FILE id=process_args kind=factory abi=2 build=nyxos-0.5.23
 return function(options)
     options = options or {}
     if type(options) ~= "table" then error("process argument options must be a table", 2) end

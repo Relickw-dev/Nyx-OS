@@ -158,11 +158,94 @@ local runOK, runError = xpcall(function()
     check(158,
         sys.fs.resolve("/tmp/test") == "/tmp/test")
 
+    local hostilePathToStringCalls = 0
+    local hostilePath = setmetatable({}, {
+        __tostring = function()
+            hostilePathToStringCalls = hostilePathToStringCalls + 1
+            return allowedTmpPath
+        end,
+    })
+    local hostileResolve, hostileResolveErr =
+        sys.fs.resolve(hostilePath)
+    check(166,
+        hostileResolve == nil
+        and type(hostileResolveErr) == "string"
+        and hostilePathToStringCalls == 0,
+        "non-string path reached VFS or executed __tostring")
+
+    local hostileExists = sys.fs.exists(hostilePath)
+    local hostileDirectory = sys.fs.isDir(hostilePath)
+    local hostileList, hostileListErr = sys.fs.list(hostilePath)
+    check(169,
+        hostileExists == false and hostileDirectory == false
+        and hostileList == nil and type(hostileListErr) == "string"
+        and hostilePathToStringCalls == 0,
+        "filesystem path type validation invoked caller metamethods")
+
+    local oversizedPath = string.rep("x", 1025)
+    local oversizedResolved, oversizedResolveErr =
+        sys.fs.resolve(oversizedPath)
+    check(172,
+        oversizedResolved == nil and type(oversizedResolveErr) == "string",
+        "VFS accepted a path beyond the bounded syscall input limit")
+
+    local recoveryIndexCalls = 0
+    local hostileRecoveryOptions = setmetatable({
+        maxEntries = 64,
+        maxDepth = 4,
+    }, {
+        __index = function()
+            recoveryIndexCalls = recoveryIndexCalls + 1
+            error("caller recovery __index must not execute")
+        end,
+    })
+    local recoveryOK = pcall(sys.fs.recover, "/", hostileRecoveryOptions)
+    check(175,
+        not recoveryOK and recoveryIndexCalls == 0,
+        "recovery options reached VFS before being normalized")
+
+    local excessiveRecoveryOK = pcall(sys.fs.recover, "/", {
+        maxEntries = 4097, maxDepth = 24,
+    })
+    check(178,
+        not excessiveRecoveryOK,
+        "VFS recovery accepted a limit above the syscall safety bound")
+
+    local cwdBefore = sys.proc.getCwd()
+    local hostileCwdOK, hostileCwdErr = sys.proc.setCwd(hostilePath)
+    check(179,
+        hostileCwdOK == false and type(hostileCwdErr) == "string"
+        and hostilePathToStringCalls == 0
+        and sys.proc.getCwd() == cwdBefore,
+        "setCwd accepted a non-string path or invoked __tostring")
+
+    local writeGuardPath = "/tmp/.nyx-vfs16-write-guard-" .. tag
+    cleanupPaths[#cleanupPaths + 1] = writeGuardPath
+    local writeGuardHandle, writeGuardOpenErr = sys.fs.open(writeGuardPath, "w")
+    assert(writeGuardHandle, tostring(writeGuardOpenErr))
+    local hostileWriteCalls = 0
+    local hostileWriteValue = setmetatable({}, {
+        __tostring = function()
+            hostileWriteCalls = hostileWriteCalls + 1
+            return "unexpected conversion"
+        end,
+    })
+    local writeGuardOK = pcall(writeGuardHandle.write, hostileWriteValue)
+    local writeLineGuardOK = true
+    if type(writeGuardHandle.writeLine) == "function" then
+        writeLineGuardOK = pcall(writeGuardHandle.writeLine, hostileWriteValue)
+    end
+    local writeGuardCloseOK = pcall(writeGuardHandle.close)
+    check(180,
+        not writeGuardOK and not writeLineGuardOK
+        and writeGuardCloseOK and hostileWriteCalls == 0,
+        "VFS handle write invoked caller __tostring inside an atomic section")
+
     local protectedPaths = {
         "/",
         "/boot/kernel.lua",
         "/sys/init.lua",
-        "/etc/modules.lua",
+        "/etc/modules.json",
         "/bin/edit.lua",
         "/lib/fmt.lua",
         "/startup.lua",
@@ -539,6 +622,38 @@ local runOK, runError = xpcall(function()
     check(539,
         invalidHandle == nil,
         invalidErr)
+
+    -- Update modes must pass the syscall whitelist and reach the selected
+    -- filesystem driver. TMPFS deliberately reports that it does not implement
+    -- update handles; it must not be rejected as an invalid syscall mode.
+    local updateModeCases = {
+        { mode = "r+", expected = "Unsupported mode: r+", id = 542 },
+        { mode = "w+", expected = "Unsupported mode: w+", id = 543 },
+        { mode = "r+b", expected = "Unsupported mode: r+b", id = 544 },
+        { mode = "w+b", expected = "Unsupported mode: w+b", id = 545 },
+    }
+    for _, case in ipairs(updateModeCases) do
+        local updateHandle, updateErr = sys.fs.open(
+            "/tmp/.nyx-update-mode-probe-" .. tag, case.mode)
+        if updateHandle then pcall(updateHandle.close) end
+        check(case.id,
+            updateHandle == nil and contains(updateErr, case.expected),
+            case.mode .. " was rejected by the syscall layer or incorrectly accepted by TMPFS")
+    end
+
+    local invalidModeCases = {
+        { mode = "rb+", id = 546 },
+        { mode = "wb+", id = 547 },
+        { mode = "a+", id = 548 },
+    }
+    for _, case in ipairs(invalidModeCases) do
+        local invalidHandle, invalidErr = sys.fs.open(
+            "/tmp/.nyx-update-mode-probe-" .. tag, case.mode)
+        if invalidHandle then pcall(invalidHandle.close) end
+        check(case.id,
+            invalidHandle == nil and contains(invalidErr, "Unsupported file mode"),
+            "non-standard " .. case.mode .. " mode was not rejected by the syscall boundary")
+    end
 
 end, function(err)
     return tostring(err)

@@ -1,16 +1,15 @@
--- /bin/edit.lua | NyxOS TUI Code Editor v2.5 (Safe Replace + Unified Menu + Text Wrap)
--- Construit curat peste API-ul TTY NyxOS, optimizat pentru CC:Tweaked / Minecraft:
---  * Soft text wrap pe liniile lungi (activ implicit, toggle cu Ctrl+P sau meniu Wrap)
---  * Bara de jos multi-linie (face wrap automat pe status, prompt, meniu si butoane)
---  * Meniu clickabil + activare cu tap pe Ctrl (fara conflict cu F1/F2/F3/Ctrl+R/S/T)
---  * AltGr-safe pe tastaturi romanesti/europene (scurtaturile cer ctrl and not alt)
---  * Randare diferentiala (cache pe linie) + cache syntax highlighting Lua
---  * Undo/Redo simetric cu tracking exact dirty/saved, auto-indent Lua, syntax check
-
+-- /bin/edit.lua | NyxOS TUI Code Editor v2.5 
 local sys, arg1, arg2 = ...
 local me = sys.proc.self()
 local ttyId = me.tty or 1
 local K = sys.keys
+local keymapLoaded, keymapLibrary = pcall(sys.lib.require, "keymap")
+if not keymapLoaded or type(keymapLibrary) ~= "table" or keymapLibrary.apiVersion ~= 1
+    or type(keymapLibrary.create) ~= "function" then
+    sys.io.err("edit: shared keymap engine unavailable: " .. tostring(keymapLibrary))
+    sys.proc.exit(1)
+    return
+end
 local SIGINT = sys.signals.SIGINT
 
 local tty = sys.registry.get("tty")
@@ -20,10 +19,6 @@ if not tty then
     return
 end
 
--- Shared presentation layer. The editor keeps ownership of its viewport,
--- syntax highlighting, cursor and event loop; common TTY drawing, fields and
--- dialogs are delegated to /lib/ui.lua. A legacy fallback remains available
--- if the shared library cannot be loaded on an older installation.
 local EDITOR_UI_OPTIONS = {
     theme = "nyx-dark",
     themeOverrides = {
@@ -50,9 +45,6 @@ end
 
 local sharedUi = createEditorUI(tty)
 
--- =========================================================================
--- 1. Argumente: edit <path>, edit <path>:<line>, edit +<line> <path>
--- =========================================================================
 local rawTarget, initialLine = nil, 1
 if type(arg1) == "string" and arg1:match("^%+%d+$") then
     initialLine = tonumber(arg1:sub(2)) or 1
@@ -74,27 +66,76 @@ if filePath and sys.fs.exists(filePath) and sys.fs.isDir(filePath) then
     return
 end
 
--- =========================================================================
--- 2. Constante & Keycodes
--- =========================================================================
 local TAB_WIDTH    = 4
 local UNDO_LIMIT   = 150
 local HL_CACHE_MAX = 256
 
-local KEY = {
-    e = K.e or 69, f = K.f or 70, g = K.g or 71, h = K.h or 72,
-    k = K.k or 75, l = K.l or 76, n = K.n or 78, o = K.o or 79,
-    p = K.p or 80, q = K.q or 81, s = K.s or 83, u = K.u or 85,
-    w = K.w or 87, x = K.x or 88, y = K.y or 89, z = K.z or 90,
-    enter = K.enter or 257, numPadEnter = K.numPadEnter or 335,
-    escape = K.escape or K.esc or 1,
-    escape = K.escape or K.esc or 1,
-    tab = K.tab or 258, backspace = K.backspace or 259,
-    delete = K.delete or 261, right = K.right or 262, left = K.left or 263,
-    down = K.down or 264, up = K.up or 265,
-    pageUp = K.pageUp or 266, pageDown = K.pageDown or 267,
-    home = K.home or 268, endKey = K["end"] or K.endKey or 269,
-}
+local editorKeymap, editorKeymapErr = keymapLibrary.create(K, {
+    profile = "editor",
+    contexts = { "editor" },
+})
+if not editorKeymap then
+    sys.io.err("edit: keymap initialization failed: " .. tostring(editorKeymapErr))
+    sys.proc.exit(1)
+    return
+end
+
+local function pushEditorKeyContext(name, fallthrough)
+    local token, err = editorKeymap:pushContext(name, { fallthrough = fallthrough == true })
+    if not token then
+        error("edit: cannot activate keymap context " .. tostring(name) .. ": " .. tostring(err), 2)
+    end
+    return token
+end
+
+local function popEditorKeyContext(token)
+    local ok, err = editorKeymap:popContext(token)
+    if not ok then
+        error("edit: cannot restore keymap context: " .. tostring(err), 2)
+    end
+end
+
+local function resolveEditorKey(input, shiftFallback)
+    return editorKeymap:resolve(input, shiftFallback and { shiftFallback = true } or nil)
+end
+
+local function editorKeyHintsForActions(actionIds, separator, hints)
+    local wanted, labels, seen = {}, {}, {}
+    for index = 1, #actionIds do wanted[actionIds[index]] = true end
+    hints = hints or editorKeymap:getHints()
+    for index = 1, #hints do
+        local hint = hints[index]
+        if wanted[hint.action] and type(hint.label) == "string" and hint.label ~= "" then
+            local normalized = hint.label:lower()
+            if not seen[normalized] then
+                seen[normalized] = true
+                labels[#labels + 1] = hint.label
+            end
+        end
+    end
+    return table.concat(labels, separator or " or ")
+end
+
+local function editorKeyHintsForContext(contextName, actionIds, separator)
+    local token = pushEditorKeyContext(contextName, false)
+    local labels = editorKeyHintsForActions(actionIds, separator)
+    popEditorKeyContext(token)
+    return labels
+end
+
+local function editorKeyHintForAction(actionId, fallback)
+    local labels = editorKeyHintsForActions({ actionId }, " or ")
+    return labels ~= "" and labels or (fallback or "")
+end
+
+local function editorKeyCharacterForAction(actionId)
+    for _, hint in ipairs(editorKeymap:getHints()) do
+        if hint.action == actionId and type(hint.value) == "string" and #hint.value == 1 then
+            return hint.value:upper()
+        end
+    end
+    return nil
+end
 
 local LUA_KW = {
     ["and"]=true, ["break"]=true, ["do"]=true, ["else"]=true, ["elseif"]=true,
@@ -125,9 +166,6 @@ local MENU_ITEMS = {
     { id = "quit",   label = "Exit"   },
 }
 
--- =========================================================================
--- 3. Starea Editorului & Cache-uri
--- =========================================================================
 local function queryIsColor()
     if tty and type(tty.isColor) == "function" then
         return tty.isColor() == true
@@ -142,16 +180,16 @@ local screenCache = {}
 local hlCache = {}
 local hlCacheCount = 0
 local barButtons = {}
-local rowMap = {} -- rowMap[r] = { line = lineIdx, sub = subIdx } pentru r = 1..viewH
+local rowMap = {}
 
 local state = {
     lines = { "" },
     cx = 1, cy = 1,
-    desiredVisX = 1,   -- in wrap mode: coloana in sub-rand (1..textW); in unwrap: coloana vizuala
-    scrollX = 0,       -- folosit doar cand wordWrap == false
-    scrollLine = 1,    -- 1-based prima linie logica din viewport
-    scrollSub = 0,     -- 0-based primul sub-rand wrappat din scrollLine
-    bottomH = 1,       -- inaltimea curenta a barii de jos (1..maxBottomRows)
+    desiredVisX = 1,
+    scrollX = 0,
+    scrollLine = 1,
+    scrollSub = 0,
+    bottomH = 1,
     wordWrap = true,
     dirty = false,
     readOnly = false,
@@ -178,6 +216,16 @@ local function setStatus(msg, col)
     state.statusCol = col or "0"
 end
 
+local editorMenuContextToken = nil
+local function syncEditorMenuContext()
+    if state.menuOpen and editorMenuContextToken == nil then
+        editorMenuContextToken = pushEditorKeyContext("menu", false)
+    elseif not state.menuOpen and editorMenuContextToken ~= nil then
+        popEditorKeyContext(editorMenuContextToken)
+        editorMenuContextToken = nil
+    end
+end
+
 local function refreshFileMeta()
     state.isLua = (filePath ~= nil and filePath:lower():sub(-4) == ".lua")
     if filePath and sys.fs.isProtected and sys.fs.isProtected(filePath) then
@@ -194,9 +242,6 @@ local function ensureWritable()
     return false
 end
 
--- =========================================================================
--- 4. I/O Fisier (Load & Save cu creare director parinte daca e permis)
--- =========================================================================
 local function splitLines(str)
     str = str:gsub("\r\n", "\n"):gsub("\r", "\n")
     if #str == 0 then return { "" } end
@@ -244,8 +289,23 @@ local function loadFile(path)
         setStatus("Open error: " .. tostring(err), "e")
         return
     end
-    local content = h.readAll() or ""
-    h.close()
+    local readOK, content, readErr = pcall(function() return h.readAll() end)
+    local closeOK, closeResult, closeErr = pcall(function() return h.close() end)
+    if not readOK or content == nil then
+        state.lines = { "" }
+        local detail = "Read error: " .. tostring(readOK and (readErr or "readAll returned nil") or content)
+        if not closeOK or closeResult == false then
+            detail = detail .. " | Close error: " .. tostring(closeOK and closeErr or closeResult)
+        end
+        setStatus(detail, "e")
+        return
+    end
+    if not closeOK or closeResult == false then
+        state.lines = { "" }
+        setStatus("Close error: " .. tostring(closeOK and closeErr or closeResult), "e")
+        return
+    end
+    content = content or ""
 
     state.lines = splitLines(content)
     if state.readOnly then
@@ -273,8 +333,6 @@ local function saveFile(targetPath)
         end
     end
 
-    -- Use a sibling temporary file so the existing document is never
-    -- truncated before the new contents have been written successfully.
     local pid = (sys.proc.self and sys.proc.self().pid) or 0
     local tempPath = nil
     for i = 1, 64 do
@@ -294,11 +352,8 @@ local function saveFile(targetPath)
     end
 
     local content = table.concat(state.lines, "\n")
-    local writeOk, writeResult, writeErr = pcall(h.write, content)
-    -- Always close before deciding whether the temporary file can be installed.
-    -- Native CC:Tweaked write() commonly returns nil on success; explicit
-    -- false (or nil plus an error detail) is treated as a driver failure.
-    local closeOk, closeResult, closeErr = pcall(h.close)
+    local writeOk, writeResult, writeErr = pcall(function() return h.write(content) end)
+    local closeOk, closeResult, closeErr = pcall(function() return h.close() end)
 
     local failures = {}
     if not writeOk then
@@ -336,9 +391,6 @@ local function saveFile(targetPath)
     return true
 end
 
--- =========================================================================
--- 5. Geometrie, Tab-uri, Wrap & Viewport
--- =========================================================================
 local function getMaxBottomRows()
     return math.min(4, math.max(1, H - 3))
 end
@@ -423,7 +475,6 @@ local function getLineVisRows(lineIdx, textW)
     return base
 end
 
--- Deplaseaza pozitia vizuala (line, sub) cu delta randuri vizuale (+ jos / - sus)
 local function stepVisualPos(line, sub, delta, textW)
     local total = #state.lines
     line = math.max(1, math.min(total, line))
@@ -492,19 +543,16 @@ local function ensureVisible()
         return
     end
 
-    -- Mod wordWrap: scrollX este mereu 0, navigam pe perechi (scrollLine, scrollSub)
     state.scrollX = 0
     local maxTopSub = getLineVisRows(state.scrollLine, textW) - 1
     state.scrollSub = math.max(0, math.min(maxTopSub, state.scrollSub))
 
     local curSub = getCursorSubRow(textW)
 
-    -- 1. Cursorul este deasupra viewport-ului
     if state.cy < state.scrollLine or (state.cy == state.scrollLine and curSub < state.scrollSub) then
         state.scrollLine = state.cy
         state.scrollSub = curSub
     else
-        -- 2. Verificam daca cursorul incape in cele viewH randuri vizibile
         local found = false
         local l, s = state.scrollLine, state.scrollSub
         for _ = 1, viewH do
@@ -527,7 +575,6 @@ local function ensureVisible()
         end
     end
 
-    -- 3. Evitam spatiul gol excesiv la baza daca exista linii deasupra viewport-ului
     local avail = 0
     local l, s = state.scrollLine, state.scrollSub
     while avail < viewH do
@@ -547,9 +594,6 @@ local function ensureVisible()
     end
 end
 
--- =========================================================================
--- 6. Motor Atomic de Editare + Undo/Redo
--- =========================================================================
 local function applySplice(startY, removeCount, insertLines, newCx, newCy)
     local oldCx, oldCy = state.cx, state.cy
     local removed = {}
@@ -643,9 +687,6 @@ local function doRedo()
     setStatus("Redo", "9")
 end
 
--- =========================================================================
--- 7. Operatii de Editare
--- =========================================================================
 local function insertText(text)
     if not ensureWritable() then return end
     text = tostring(text):gsub("\r\n", "\n"):gsub("\r", "\n")
@@ -726,21 +767,18 @@ local function cutLine()
     else
         applySplice(state.cy, 1, {}, 1, math.min(state.cy, #state.lines - 1))
     end
-    setStatus("Cut line (Ctrl+U to paste)", "9")
+    setStatus("Cut line (" .. editorKeyHintForAction("edit.paste_line", "Ctrl+U") .. " to paste)", "9")
 end
 
 local function pasteLine()
     if not ensureWritable() then return end
     if state.clipboard == nil then
-        return setStatus("Clipboard empty (Ctrl+K to cut line)", "8")
+        return setStatus("Clipboard empty (" .. editorKeyHintForAction("edit.cut_line", "Ctrl+K") .. " to cut line)", "8")
     end
     applySplice(state.cy, 0, { state.clipboard }, 1, state.cy + 1)
     setStatus("Pasted line", "9")
 end
 
--- =========================================================================
--- 8. Lua Syntax Highlighting (cu cache) & Syntax Check
--- =========================================================================
 local OP_CHARS = {}
 for c in ("(){}[]=+-*/%<>~#:,.;"):gmatch(".") do OP_CHARS[c] = true end
 
@@ -879,16 +917,12 @@ local function checkLuaSyntax()
     return false
 end
 
--- =========================================================================
--- 9. Utilitare Wrap pentru Bara de Jos + Randare Diferentiala
--- =========================================================================
 local function padExact(s, len)
     if #s > len then return s:sub(1, len) end
     if #s < len then return s .. string.rep(" ", len - #s) end
     return s
 end
 
--- Face word-wrap curat pentru mesaje/help; taie fortat doar cuvintele mai lungi decat width
 local function wrapPlainText(text, width, maxRows)
     width = math.max(1, width)
     maxRows = math.max(1, maxRows or 4)
@@ -908,7 +942,6 @@ local function wrapPlainText(text, width, maxRows)
             local nextCh = text:sub(pos + width, pos + width)
             local splitAt = nil
             if nextCh ~= " " then
-                -- Cautam ultimul spatiu din a doua treime a randului pentru wrap lizibil
                 for k = #chunk, math.max(2, math.floor(width / 3)), -1 do
                     if chunk:sub(k, k) == " " then
                         splitAt = k
@@ -938,7 +971,6 @@ local function wrapPlainText(text, width, maxRows)
     return rows
 end
 
--- Aseaza tokeni/butoane pe 1..maxRows randuri ale barii de jos cu coordonate exacte de click
 local function layoutWrappedTokens(tokens, bg, fgDef, maxRows, padLeft)
     maxRows = math.max(1, maxRows)
     local rows = {}
@@ -996,7 +1028,7 @@ local function layoutWrappedTokens(tokens, bg, fgDef, maxRows, padLeft)
         if tk.id then
             buttons[#buttons + 1] = {
                 id = tk.id,
-                rowOffset = #rows, -- 1-based offset in bara de jos
+                rowOffset = #rows,
                 x1 = cur.col,
                 x2 = cur.col + #lbl - 1,
             }
@@ -1026,10 +1058,9 @@ local function buildBottomBarSpec(customSpec)
     local bg = isColor and "7" or "0"
     local fgDef = isColor and "0" or "f"
 
-    -- 1. Prompt interactiv (wrap pe caractere cu pozitionare exacta a cursorului)
     if customSpec and customSpec.kind == "prompt" then
         local full = " " .. customSpec.text
-        local maxCap = maxRows * W - 1 -- lasam 1 celula pentru cursor
+        local maxCap = maxRows * W - 1
         if #full > maxCap then
             full = full:sub(#full - maxCap + 1)
         end
@@ -1048,13 +1079,11 @@ local function buildBottomBarSpec(customSpec)
         return rows, {}, { rowOffset = cursorRowOffset, x = math.min(W, cursorX) }
     end
 
-    -- 2. Confirmare custom cu tokeni clickabili (ex: Unsaved quit)
     if customSpec and customSpec.kind == "tokens" then
         local rows, btns = layoutWrappedTokens(customSpec.tokens, bg, fgDef, maxRows, true)
         return rows, btns, nil
     end
 
-    -- 3. Text custom simplu (ex: Help footer)
     if customSpec and customSpec.kind == "text" then
         local innerW = math.max(1, W - 1)
         local wrapped = wrapPlainText(customSpec.text, innerW, maxRows)
@@ -1067,7 +1096,6 @@ local function buildBottomBarSpec(customSpec)
         return rows, {}, nil
     end
 
-    -- 4. Meniu unic (deschis cu tap pe Ctrl sau click pe bara de jos)
     if state.menuOpen then
         local tokens = {}
         for i, item in ipairs(MENU_ITEMS) do
@@ -1086,7 +1114,6 @@ local function buildBottomBarSpec(customSpec)
         return rows, btns, nil
     end
 
-    -- 5. Mesaj de status - wrap automat daca depaseste W (nu mai taie erorile/caile)
     if state.statusMsg then
         local innerW = math.max(1, W - 1)
         local wrapped = wrapPlainText(state.statusMsg, innerW, maxRows)
@@ -1100,12 +1127,34 @@ local function buildBottomBarSpec(customSpec)
         return rows, {}, nil
     end
 
-    -- 6. Bara de hint implicita (fara al doilea meniu duplicat)
+    if sharedUi and type(sharedUi.layoutCommandBar) == "function" then
+        local commands = {
+            { id = "menu", label = "Menu", shortcut = "Ctrl", compactLabel = "Menu",
+                static = true, priority = 100 },
+            { id = "save", label = "Save", shortcut = editorKeymap:getHint("file.save", { firstOnly = true }) or "",
+                compactLabel = "Save", static = true, priority = 90 },
+            { id = "find", label = "Find", shortcut = editorKeymap:getHint("search.open", { firstOnly = true }) or "",
+                compactLabel = "Find", static = true, priority = 80 },
+            { id = "help", label = "Help", shortcut = editorKeymap:getHint("help.open", { firstOnly = true }) or "",
+                compactLabel = "Help", static = true, priority = 70 },
+            { id = "quit", label = "Quit", shortcut = editorKeymap:getHint("app.quit", { firstOnly = true }) or "",
+                compactLabel = "Quit", static = true, priority = 60 },
+        }
+        local layoutOK, layout = sharedUi:layoutCommandBar(commands, {
+            width = W, row = H, gap = 2, align = "left",
+        })
+        if layoutOK == true and type(layout) == "table" then
+            return {{
+                text = layout.text,
+                fg = layout.foreground,
+                bg = layout.background,
+            }}, {}, nil
+        end
+    end
     local hintText = (W >= 35) and "Press Ctrl or click here for menu" or "Ctrl / Click: Menu"
     local wrapped = wrapPlainText(hintText, math.max(1, W - 1), maxRows)
     local rows = {}
-    local hFg = string.rep(isColor and "4" or "f", W)
-    local hBg = string.rep(bg, W)
+    local hBg = string.rep("0", W)
     for i, line in ipairs(wrapped) do
         rows[i] = { text = padExact(" " .. line, W), fg = hFg, bg = hBg }
     end
@@ -1264,6 +1313,7 @@ local function syncCursor()
 end
 
 local function render(customBottom)
+    syncEditorMenuContext()
     if customBottom and customBottom.kind == "prompt" and sharedUi
         and type(sharedUi.drawInput) == "function" then
         state.bottomH = 1
@@ -1281,8 +1331,6 @@ local function render(customBottom)
             tty.setCursor(ttyId, inputInfo.cursorX, H)
             return H
         end
-        -- If the UI input primitive cannot draw (for example during TTY
-        -- reconnection), fall through to the editor's compatible legacy path.
     end
 
     local bRows, bBtns, bCursor = buildBottomBarSpec(customBottom)
@@ -1302,9 +1350,6 @@ local function render(customBottom)
     return bStartY
 end
 
--- =========================================================================
--- 10. Prompturi Interactive, Cautare, Help & Actiuni Meniu
--- =========================================================================
 local function reattachTTY()
     local reg = sys.registry.get("tty")
     if reg then
@@ -1324,6 +1369,15 @@ end
 
 local function promptInput(label, initial)
     local buf = initial or ""
+    syncEditorMenuContext()
+    local contextToken = pushEditorKeyContext("prompt", false)
+    local function finish(value)
+        if contextToken then
+            popEditorKeyContext(contextToken)
+            contextToken = nil
+        end
+        return value
+    end
     local function promptSpec()
         return { kind = "prompt", text = label .. buf, label = label, value = buf, cursor = #buf + 1 }
     end
@@ -1332,7 +1386,7 @@ local function promptInput(label, initial)
     while true do
         local msg = sys.ipc.recv()
         if msg and msg.topic == "proc.signal" then
-            return nil
+            return finish(nil)
         elseif msg and msg.topic == "tty.ready" then
             reattachTTY()
             bStartY = render(promptSpec())
@@ -1344,23 +1398,40 @@ local function promptInput(label, initial)
                 invalidateScreen()
                 bStartY = render(promptSpec())
             elseif p.ev == "ctrl_menu" then
-                return nil
+                return finish(nil)
             elseif p.ev == "mouse_click" and p.p3 < bStartY then
-                return nil
+                return finish(nil)
             elseif p.ev == "char" and type(p.p1) == "string" then
-                local b = p.p1:byte(1)
-                if b and b >= 32 and b ~= 127 then
-                    buf = buf .. p.p1
+                local status, action = resolveEditorKey(p, false)
+                if status == "matched" and action.id == "prompt.submit" then
+                    return finish(buf)
+                elseif status == "suppressed" then
+                elseif status == "error" then
+                    setStatus("Prompt keymap error: " .. tostring(action and action.message or "invalid event"), "e")
                     bStartY = render(promptSpec())
+                elseif status == "unhandled" then
+                    local b = p.p1:byte(1)
+                    if b and b >= 32 and b ~= 127 then
+                        buf = buf .. p.p1
+                        bStartY = render(promptSpec())
+                    end
                 end
             elseif p.ev == "paste" and type(p.p1) == "string" then
                 buf = buf .. p.p1:gsub("[\r\n\t]", " ")
                 bStartY = render(promptSpec())
             elseif p.ev == "key" then
-                if p.p1 == KEY.enter or p.p1 == KEY.numPadEnter then
-                    return buf
-                elseif p.p1 == KEY.backspace and #buf > 0 then
-                    buf = buf:sub(1, -2)
+                local status, action = resolveEditorKey(p, false)
+                if status == "matched" then
+                    if action.id == "prompt.submit" then
+                        return finish(buf)
+                    elseif action.id == "prompt.backspace" and #buf > 0 then
+                        buf = buf:sub(1, -2)
+                        bStartY = render(promptSpec())
+                    elseif action.id == "app.cancel" then
+                        return finish(nil)
+                    end
+                elseif status == "error" then
+                    setStatus("Prompt keymap error: " .. tostring(action and action.message or "invalid event"), "e")
                     bStartY = render(promptSpec())
                 end
             end
@@ -1370,7 +1441,7 @@ end
 
 local function findNext(query, fromNext)
     if not query or #query == 0 then
-        setStatus("No search term (Ctrl+F)", "8")
+        setStatus("No search term (" .. editorKeyHintForAction("search.open", "Ctrl+F") .. ")", "8")
         return false
     end
     local needle = query:lower()
@@ -1400,23 +1471,68 @@ local function findNext(query, fromNext)
 end
 
 local function showHelp()
+    local helpShortcuts = {
+        { "file.save", "Save" },
+        { "file.save_as", "Save as" },
+        { "app.quit", "Quit" },
+        { "edit.toggle_wrap", "Toggle word wrap" },
+        { "edit.check", "Lua syntax check" },
+        { "search.open", "Find" },
+        { "search.next", "Find next" },
+        { "edit.goto_line", "Go to line" },
+        { "edit.undo", "Undo" },
+        { "edit.redo", "Redo" },
+        { "edit.cut_line", "Cut line" },
+        { "edit.paste_line", "Paste line" },
+        { "edit.toggle_line_numbers", "Toggle line numbers" },
+    }
+    local activeHints = editorKeymap:getHints()
+    local function labelsFor(actionId)
+        return editorKeyHintsForActions({ actionId }, " / ", activeHints)
+    end
     local rawHelp = {
-        { txt = "=== NyxOS TUI Editor v2.3 ===", col = "4" },
+        { txt = "=== NyxOS TUI Editor v2.5 ===", col = "4" },
         { txt = "" },
         { txt = "Tap Ctrl / Click bar : Menu" },
-        { txt = "Ctrl+O / Ctrl+W      : Save / SaveAs" },
-        { txt = "Ctrl+Q / Ctrl+X      : Quit" },
-        { txt = "Quit dialog          : Arrows/Tab, Enter, Esc" },
-        { txt = "Ctrl+P               : Toggle wrap" },
-        { txt = "Ctrl+E               : Lua syntax check" },
-        { txt = "Ctrl+F / Ctrl+N      : Find / Next" },
-        { txt = "Ctrl+G               : Go to line" },
-        { txt = "Ctrl+Z / Ctrl+Y      : Undo / Redo" },
-        { txt = "Ctrl+K / Ctrl+U      : Cut / Paste line" },
-        { txt = "Ctrl+L               : Line numbers" },
-        { txt = "System files         : sudo edit <path>" },
-        { txt = "" },
-        { txt = "[Enter / q / Ctrl / Click to close]", col = "5" },
+    }
+    for _, item in ipairs(helpShortcuts) do
+        local labels = labelsFor(item[1])
+        if labels ~= "" then
+            rawHelp[#rawHelp + 1] = { txt = labels .. " : " .. item[2] }
+        end
+    end
+    syncEditorMenuContext()
+    local promptHints = editorKeyHintsForContext("prompt",
+        { "prompt.submit", "app.cancel", "prompt.backspace" }, "/")
+    local menuHints = editorKeyHintsForContext("menu",
+        { "menu.previous", "menu.next", "menu.activate", "app.cancel" }, "/")
+    local dialogHints = editorKeyHintsForContext("dialog",
+        { "dialog.previous", "dialog.next", "dialog.activate", "app.cancel",
+            "dialog.save", "dialog.discard", "dialog.cancel" }, "/")
+    if promptHints ~= "" then rawHelp[#rawHelp + 1] = { txt = "Prompts : " .. promptHints } end
+    if menuHints ~= "" then rawHelp[#rawHelp + 1] = { txt = "Menu : " .. menuHints } end
+    rawHelp[#rawHelp + 1] = {
+        txt = "Quit dialog : " .. (dialogHints ~= "" and dialogHints or "Use dialog controls"),
+    }
+    rawHelp[#rawHelp + 1] = { txt = "System files         : sudo edit <path>" }
+    rawHelp[#rawHelp + 1] = { txt = "" }
+
+    syncEditorMenuContext()
+    local helpContextToken = pushEditorKeyContext("help", false)
+    local closeHints, closeSeen = {}, {}
+    for _, hint in ipairs(editorKeymap:getHints()) do
+        if hint.action == "help.close" and type(hint.label) == "string" and hint.label ~= "" then
+            local normalized = hint.label:lower()
+            if not closeSeen[normalized] then
+                closeSeen[normalized] = true
+                closeHints[#closeHints + 1] = hint.label
+            end
+        end
+    end
+    local closeHintText = table.concat(closeHints, " / ")
+    rawHelp[#rawHelp + 1] = {
+        txt = "[" .. (closeHintText ~= "" and (closeHintText .. " / ") or "") .. "Ctrl / Click to close]",
+        col = "5",
     }
 
     local function drawHelp()
@@ -1425,28 +1541,27 @@ local function showHelp()
             render()
             sharedUi:drawDialog({
                 title = "NyxOS Editor Help",
-                message = {
-                    "Ctrl / click footer: Open menu",
-                    "Ctrl+O / Ctrl+W: Save / Save As",
-                    "Ctrl+Q / Ctrl+X: Quit",
-                    "Quit dialog: arrows/Tab, Enter, Escape",
-                    "Ctrl+P: Toggle word wrap",
-                    "Ctrl+E: Lua syntax check",
-                    "Ctrl+F / Ctrl+N: Find / Find next",
-                    "Ctrl+G: Go to line",
-                    "Ctrl+Z / Ctrl+Y: Undo / Redo",
-                    "Ctrl+K / Ctrl+U: Cut / Paste line",
-                    "Ctrl+L: Toggle line numbers",
-                    "System files: sudo edit <path>",
-                },
-                buttons = { { id = "close", label = "Close" } },
+                message = (function()
+                    local messages = {}
+                    for _, item in ipairs(rawHelp) do
+                        if item.txt ~= "" and not item.txt:find("^===")
+                            and not item.txt:find("^%[") then
+                            messages[#messages + 1] = item.txt
+                        end
+                    end
+                    return messages
+                end)(),
+                buttons = { { id = "close", label = "Close" .. (closeHintText ~= "" and (" [" .. closeHintText .. "]") or "") } },
                 maxWidth = math.min(math.max(12, W - 2), 52),
                 height = H,
             })
             tty.setCursorBlink(ttyId, false)
             return
         end
-        local footerSpec = { kind = "text", text = "Press Enter, q, Ctrl, or Click to close..." }
+        local footerSpec = {
+            kind = "text",
+            text = "Press " .. (closeHintText ~= "" and (closeHintText .. ", ") or "") .. "Ctrl, or Click to close...",
+        }
         local bRows, bBtns = buildBottomBarSpec(footerSpec)
         state.bottomH = #bRows
         renderTopBar()
@@ -1488,14 +1603,17 @@ local function showHelp()
                 W, H = tty.getSize()
                 updateDesiredVisX()
                 drawHelp()
-            elseif p.ev == "char" then
-                local c = p.p1:lower()
-                if c == "q" or c == " " then break end
-            elseif p.ev == "key" and not p.p2 then
-                if p.p1 == KEY.enter or p.p1 == KEY.numPadEnter then break end
+            elseif p.ev == "key" or p.ev == "char" then
+                local status, action = resolveEditorKey(p, false)
+                if status == "matched" and action.id == "help.close" then
+                    break
+                elseif status == "error" then
+                    setStatus("Help keymap error: " .. tostring(action and action.message or "invalid event"), "e")
+                end
             end
         end
     end
+    popEditorKeyContext(helpContextToken)
     invalidateScreen()
 end
 
@@ -1525,14 +1643,37 @@ local function handleQuit()
         return
     end
 
-    local quitChoices = {
-        { id = "save", label = "Save", shortcut = "S" },
-        { id = "discard", label = "Discard", shortcut = "D" },
-        { id = "cancel", label = "Cancel", shortcut = "C" },
-    }
     local selectedButton = 1
-    local quitSpec
     local dialogBounds
+    syncEditorMenuContext()
+    local contextToken = pushEditorKeyContext("dialog", false)
+    local quitChoices = {
+        { id = "save", label = "Save", shortcut = editorKeyCharacterForAction("dialog.save") },
+        { id = "discard", label = "Discard", shortcut = editorKeyCharacterForAction("dialog.discard") },
+        { id = "cancel", label = "Cancel", shortcut = editorKeyCharacterForAction("dialog.cancel") },
+    }
+
+
+    local function buildDialogInstructions()
+        local previous = editorKeyHintsForActions({ "dialog.previous" }, "/")
+        local nextChoice = editorKeyHintsForActions({ "dialog.next" }, "/")
+        local activate = editorKeyHintsForActions({ "dialog.activate" }, "/")
+        local cancel = editorKeyHintsForActions({ "app.cancel" }, "/")
+        local save = editorKeyHintsForActions({ "dialog.save" }, "/")
+        local discard = editorKeyHintsForActions({ "dialog.discard" }, "/")
+        local cancelChoice = editorKeyHintsForActions({ "dialog.cancel" }, "/")
+        local parts = {}
+        if previous ~= "" then parts[#parts + 1] = previous .. ": Previous" end
+        if nextChoice ~= "" then parts[#parts + 1] = nextChoice .. ": Next" end
+        if activate ~= "" then parts[#parts + 1] = activate .. ": Confirm" end
+        if cancel ~= "" then parts[#parts + 1] = cancel .. ": Cancel" end
+        local choices = {}
+        if save ~= "" then choices[#choices + 1] = save .. ": Save" end
+        if discard ~= "" then choices[#choices + 1] = discard .. ": Discard" end
+        if cancelChoice ~= "" then choices[#choices + 1] = cancelChoice .. ": Cancel" end
+        if #choices > 0 then parts[#parts + 1] = table.concat(choices, "  ") end
+        return table.concat(parts, "    ")
+    end
 
     local function buildLegacyQuitSpec()
         local tokens = {
@@ -1542,14 +1683,14 @@ local function handleQuit()
             local selected = index == selectedButton
             tokens[#tokens + 1] = {
                 id = choice.id,
-                label = selected and ("[" .. choice.shortcut .. "]" .. choice.label)
-                    or (" " .. choice.shortcut .. "  " .. choice.label),
+                label = selected and ((choice.shortcut and ("[" .. choice.shortcut .. "]") or "") .. choice.label)
+                    or ((choice.shortcut and (" " .. choice.shortcut .. "  ") or " ") .. choice.label),
                 fg = selected and (isColor and "f" or "0") or (isColor and "4" or "f"),
                 bg = selected and (isColor and "4" or "f") or (isColor and "7" or "0"),
                 gap = 1,
             }
         end
-        quitSpec = { kind = "tokens", tokens = tokens }
+        return { kind = "tokens", tokens = tokens }
     end
 
     local function drawQuitPrompt(redrawEditor)
@@ -1562,7 +1703,7 @@ local function handleQuit()
                 title = "Unsaved changes",
                 message = {
                     "Save your changes before leaving the editor?",
-                    "Arrows / Tab: Select    Enter: Confirm    Esc: Cancel",
+                    buildDialogInstructions(),
                 },
                 buttons = quitChoices,
                 selectedButton = selectedButton,
@@ -1574,12 +1715,9 @@ local function handleQuit()
                 return bounds
             end
         end
-        buildLegacyQuitSpec()
-        render(quitSpec)
+        render(buildLegacyQuitSpec())
         return nil
     end
-
-    dialogBounds = drawQuitPrompt(true)
 
     local function finishChoice(choice)
         if choice == "save" then
@@ -1601,87 +1739,72 @@ local function handleQuit()
         return true
     end
 
-    local function activateSelection()
-        local choice = quitChoices[selectedButton]
-        if choice then
-            finishChoice(choice.id)
-            return true
-        end
-        return false
-    end
-
-    while true do
-        local msg = sys.ipc.recv()
-        if msg and msg.topic == "proc.signal" then
-            setStatus("Quit cancelled", "8")
-            return
-        elseif msg and msg.topic == "tty.ready" then
-            reattachTTY()
-            dialogBounds = drawQuitPrompt(true)
-        elseif msg and msg.topic == "tty.input" then
-            local p = msg.payload
-            if p.ev == "term_resize" then
-                W, H = tty.getSize()
-                updateDesiredVisX()
-                invalidateScreen()
+    local function runDialogLoop()
+        dialogBounds = drawQuitPrompt(true)
+        while true do
+            local msg = sys.ipc.recv()
+            if msg and msg.topic == "proc.signal" then
+                return "cancel"
+            elseif msg and msg.topic == "tty.ready" then
+                reattachTTY()
                 dialogBounds = drawQuitPrompt(true)
-            elseif p.ev == "ctrl_menu" then
-                setStatus("Quit cancelled", "8")
-                return
-            elseif p.ev == "mouse_click" and p.p1 == 1 then
-                local choice
-                if dialogBounds and type(dialogBounds.buttons) == "table" then
-                    for _, button in ipairs(dialogBounds.buttons) do
-                        if not button.disabled and p.p3 == button.y
-                            and p.p2 >= button.x1 and p.p2 <= button.x2 then
-                            choice = button.id
-                            break
+            elseif msg and msg.topic == "tty.input" then
+                local input = msg.payload
+                if input.ev == "term_resize" then
+                    W, H = tty.getSize()
+                    updateDesiredVisX()
+                    invalidateScreen()
+                    dialogBounds = drawQuitPrompt(true)
+                elseif input.ev == "ctrl_menu" then
+                    return "cancel"
+                elseif input.ev == "mouse_click" and input.p1 == 1 then
+                    local choice
+                    if dialogBounds and type(dialogBounds.buttons) == "table" then
+                        for _, button in ipairs(dialogBounds.buttons) do
+                            if not button.disabled and input.p3 == button.y
+                                and input.p2 >= button.x1 and input.p2 <= button.x2 then
+                                choice = button.id
+                                break
+                            end
+                        end
+                    else
+                        for _, button in ipairs(barButtons) do
+                            if input.p3 == button.y and input.p2 >= button.x1 and input.p2 <= button.x2 then
+                                choice = button.id
+                                break
+                            end
                         end
                     end
-                else
-                    for _, btn in ipairs(barButtons) do
-                        if p.p3 == btn.y and p.p2 >= btn.x1 and p.p2 <= btn.x2 then
-                            choice = btn.id
-                            break
+                    if choice then return choice end
+                elseif input.ev == "key" or input.ev == "char" then
+                    local status, action = resolveEditorKey(input, false)
+                    if status == "matched" then
+                        if action.id == "dialog.previous" then
+                            moveSelection(-1)
+                        elseif action.id == "dialog.next" then
+                            moveSelection(1)
+                        elseif action.id == "dialog.activate" then
+                            local selected = quitChoices[selectedButton]
+                            return selected and selected.id or "cancel"
+                        elseif action.id == "dialog.save" then
+                            return "save"
+                        elseif action.id == "dialog.discard" then
+                            return "discard"
+                        elseif action.id == "dialog.cancel" or action.id == "app.cancel" then
+                            return "cancel"
                         end
+                    elseif status == "error" then
+                        setStatus("Dialog keymap error: " .. tostring(action and action.message or "invalid event"), "e")
+                        dialogBounds = drawQuitPrompt(false)
                     end
-                end
-                if choice then
-                    finishChoice(choice)
-                    return
-                end
-            elseif p.ev == "key" then
-                local key = p.p1
-                if key == KEY.left or key == KEY.up then
-                    moveSelection(-1)
-                elseif key == KEY.right or key == KEY.down or key == KEY.tab then
-                    moveSelection(1)
-                elseif key == KEY.enter or key == KEY.numPadEnter then
-                    if not p.p2 then
-                        activateSelection()
-                        return
-                    end
-                elseif key == KEY.escape then
-                    if not p.p2 then
-                        finishChoice("cancel")
-                        return
-                    end
-                end
-            elseif p.ev == "char" and type(p.p1) == "string" then
-                local c = p.p1:lower()
-                if c == "s" then
-                    finishChoice("save")
-                    return
-                elseif c == "d" then
-                    finishChoice("discard")
-                    return
-                elseif c == "c" then
-                    finishChoice("cancel")
-                    return
                 end
             end
         end
     end
+
+    local choice = runDialogLoop()
+    popEditorKeyContext(contextToken)
+    finishChoice(choice)
 end
 
 local function toggleWordWrap()
@@ -1695,8 +1818,10 @@ end
 
 local function runAction(actionId)
     state.menuOpen = false
+    syncEditorMenuContext()
     if actionId == "menu" then
         state.menuOpen = true
+        syncEditorMenuContext()
         state.menuIdx = 1
         state.statusMsg = nil
     elseif actionId == "save" then
@@ -1733,9 +1858,6 @@ local function runAction(actionId)
     end
 end
 
--- =========================================================================
--- 11. Navigare Cursor pe Linii Wrappate (Up / Down / PageUp / PageDown)
--- =========================================================================
 local function moveVertical(deltaRows)
     local textW = getTextW()
     if not state.wordWrap then
@@ -1775,9 +1897,6 @@ local function moveVertical(deltaRows)
     state.cx = visToCol(line, targetVis)
 end
 
--- =========================================================================
--- 12. Bucla Principala (xpcall + cleanup garantat alt-screen)
--- =========================================================================
 sys.proc.trap(SIGINT, true)
 sys.ipc.subscribe("tty.ready")
 
@@ -1791,6 +1910,99 @@ if tty.enterAltScreen then
 end
 if not enteredAlt then
     tty.clear(ttyId)
+end
+
+local function applyEditorKeyAction(action)
+    if type(action) ~= "table" then return false end
+    local id = action.id
+    if id == "app.quit" then
+        runAction("quit")
+    elseif id == "file.save" then
+        runAction("save")
+    elseif id == "file.save_as" then
+        runAction("saveas")
+    elseif id == "search.open" then
+        runAction("find")
+    elseif id == "search.next" then
+        findNext(state.lastSearch, true)
+    elseif id == "edit.goto_line" then
+        runAction("goto")
+    elseif id == "edit.check" then
+        runAction("check")
+    elseif id == "edit.toggle_wrap" then
+        runAction("wrap")
+    elseif id == "help.open" then
+        runAction("help")
+    elseif id == "edit.toggle_line_numbers" then
+        state.showLineNums = not state.showLineNums
+        updateDesiredVisX()
+        invalidateScreen()
+        setStatus("Line numbers: " .. (state.showLineNums and "ON" or "OFF"), "9")
+    elseif id == "edit.undo" then
+        doUndo()
+    elseif id == "edit.redo" then
+        doRedo()
+    elseif id == "edit.cut_line" then
+        cutLine()
+    elseif id == "edit.paste_line" then
+        pasteLine()
+    elseif id == "nav.left" then
+        state.statusMsg = nil
+        if state.cx > 1 then state.cx = state.cx - 1
+        elseif state.cy > 1 then state.cy = state.cy - 1; state.cx = #state.lines[state.cy] + 1 end
+        updateDesiredVisX()
+    elseif id == "nav.right" then
+        state.statusMsg = nil
+        if state.cx <= #state.lines[state.cy] then state.cx = state.cx + 1
+        elseif state.cy < #state.lines then state.cy = state.cy + 1; state.cx = 1 end
+        updateDesiredVisX()
+    elseif id == "nav.up" then
+        state.statusMsg = nil
+        moveVertical(-1)
+    elseif id == "nav.down" then
+        state.statusMsg = nil
+        moveVertical(1)
+    elseif id == "view.top" then
+        if action.bindingId == "editor.cursor.ctrl_home" then
+            state.cy, state.cx = 1, 1
+        else
+            local first = state.lines[state.cy]:find("%S")
+            state.cx = (first and state.cx ~= first) and first or 1
+        end
+        updateDesiredVisX()
+    elseif id == "view.bottom" then
+        if action.bindingId == "editor.cursor.ctrl_end" then
+            state.cy = #state.lines
+            state.cx = #state.lines[state.cy] + 1
+        else
+            state.cx = #state.lines[state.cy] + 1
+        end
+        updateDesiredVisX()
+    elseif id == "view.page_up" or id == "view.page_down" then
+        local step = math.max(1, getViewH() - 1)
+        local direction = id == "view.page_up" and -1 or 1
+        local textW = getTextW()
+        state.scrollLine, state.scrollSub = stepVisualPos(
+            state.scrollLine, state.scrollSub, direction * step, textW
+        )
+        moveVertical(direction * step)
+    elseif id == "edit.insert_newline" then
+        state.statusMsg = nil
+        insertNewLine()
+    elseif id == "edit.insert_tab" then
+        state.statusMsg = nil
+        insertTab()
+    elseif id == "edit.backspace" then
+        state.statusMsg = nil
+        doBackspace()
+    elseif id == "edit.delete" then
+        state.statusMsg = nil
+        doDelete()
+    else
+        return false
+    end
+    if state.running then render() end
+    return true
 end
 
 local okRun, runErr = xpcall(function()
@@ -1868,7 +2080,6 @@ local okRun, runErr = xpcall(function()
                 local newL, newS = stepVisualPos(
                     state.scrollLine, state.scrollSub, dir * 3, textW
                 )
-                -- Limitam scroll-ul la pozitia maxima valida a viewport-ului (nu trage cursorul la baza)
                 local lastLine = #state.lines
                 local lastSub = getLineVisRows(lastLine, textW) - 1
                 local maxL, maxS = stepVisualPos(lastLine, lastSub, -(viewH - 1), textW)
@@ -1877,7 +2088,6 @@ local okRun, runErr = xpcall(function()
                 end
                 state.scrollLine, state.scrollSub = newL, newS
 
-                -- Mentinem cursorul in interiorul viewport-ului dupa scroll
                 local curSub = getCursorSubRow(textW)
                 if state.cy < state.scrollLine or (state.cy == state.scrollLine and curSub < state.scrollSub) then
                     state.cy = state.scrollLine
@@ -1899,35 +2109,61 @@ local okRun, runErr = xpcall(function()
 
             elseif state.menuOpen then
                 if ev == "key" then
-                    if p.p1 == KEY.left then
-                        state.menuIdx = ((state.menuIdx - 2) % #MENU_ITEMS) + 1
-                        render()
-                    elseif p.p1 == KEY.right then
-                        state.menuIdx = (state.menuIdx % #MENU_ITEMS) + 1
-                        render()
-                    elseif p.p1 == KEY.enter or p.p1 == KEY.numPadEnter then
-                        runAction(MENU_ITEMS[state.menuIdx].id)
-                        if state.running then render() end
-                    elseif p.p1 == KEY.up or p.p1 == KEY.down then
-                        state.menuOpen = false
+                    local status, action = resolveEditorKey(p, false)
+                    if status == "matched" then
+                        if action.id == "menu.previous" then
+                            state.menuIdx = ((state.menuIdx - 2) % #MENU_ITEMS) + 1
+                            render()
+                        elseif action.id == "menu.next" then
+                            state.menuIdx = (state.menuIdx % #MENU_ITEMS) + 1
+                            render()
+                        elseif action.id == "menu.activate" then
+                            runAction(MENU_ITEMS[state.menuIdx].id)
+                            if state.running then render() end
+                        elseif action.id == "menu.close" or action.id == "app.cancel" then
+                            state.menuOpen = false
+                            render()
+                        end
+                    elseif status == "error" then
+                        setStatus("Menu keymap error: " .. tostring(action and action.message or "invalid event"), "e")
                         render()
                     end
                 elseif ev == "char" and type(p.p1) == "string" then
-                    local b = p.p1:byte(1)
-                    if b and b >= 32 and b ~= 127 then
-                        state.menuOpen = false
-                        state.statusMsg = nil
-                        insertText(p.p1)
+                    local status, action = resolveEditorKey(p, false)
+                    if status == "matched" then
+                        if action.id == "menu.activate" then
+                            runAction(MENU_ITEMS[state.menuIdx].id)
+                            if state.running then render() end
+                        end
+                    elseif status == "suppressed" then
+                    elseif status == "error" then
+                        setStatus("Menu keymap error: " .. tostring(action and action.message or "invalid event"), "e")
                         render()
+                    elseif status == "unhandled" then
+                        local b = p.p1:byte(1)
+                        if b and b >= 32 and b ~= 127 then
+                            state.menuOpen = false
+                            state.statusMsg = nil
+                            insertText(p.p1)
+                            render()
+                        end
                     end
                 end
 
             elseif ev == "char" and type(p.p1) == "string" then
-                local b = p.p1:byte(1)
-                if b and b >= 32 and b ~= 127 then
-                    state.statusMsg = nil
-                    insertText(p.p1)
+                local status, action = resolveEditorKey(p, true)
+                if status == "matched" then
+                    applyEditorKeyAction(action)
+                elseif status == "suppressed" then
+                    setStatus("Keymap input error: " .. tostring(action and action.message or "invalid event"), "e")
                     render()
+                elseif status == "unhandled" then
+                    local b = p.p1:byte(1)
+                    if b and b >= 32 and b ~= 127 then
+                        state.statusMsg = nil
+                        insertText(p.p1)
+                        render()
+                    end
                 end
 
             elseif ev == "paste" and type(p.p1) == "string" then
@@ -1936,120 +2172,12 @@ local okRun, runErr = xpcall(function()
                 render()
 
             elseif ev == "key" then
-                local code = p.p1
-                local isRepeat = (p.p2 == true)
-                local ctrl = (p.ctrl == true) and (p.alt ~= true)
-
-                if ctrl then
-                    if not isRepeat then
-                        if code == KEY.o or code == KEY.s then
-                            runAction("save")
-                        elseif code == KEY.w then
-                            runAction("saveas")
-                        elseif code == KEY.q or code == KEY.x then
-                            runAction("quit")
-                        elseif code == KEY.f then
-                            runAction("find")
-                        elseif code == KEY.n then
-                            findNext(state.lastSearch, true)
-                        elseif code == KEY.g then
-                            runAction("goto")
-                        elseif code == KEY.e then
-                            runAction("check")
-                        elseif code == KEY.p then
-                            runAction("wrap")
-                        elseif code == KEY.h then
-                            runAction("help")
-                        elseif code == KEY.l then
-                            state.showLineNums = not state.showLineNums
-                            updateDesiredVisX()
-                            invalidateScreen()
-                            setStatus("Line numbers: " .. (state.showLineNums and "ON" or "OFF"), "9")
-                        elseif code == KEY.z then
-                            doUndo()
-                        elseif code == KEY.y then
-                            doRedo()
-                        elseif code == KEY.k then
-                            cutLine()
-                        elseif code == KEY.u then
-                            pasteLine()
-                        elseif code == KEY.home then
-                            state.cy, state.cx = 1, 1
-                            updateDesiredVisX()
-                        elseif code == KEY.endKey then
-                            state.cy = #state.lines
-                            state.cx = #state.lines[state.cy] + 1
-                            updateDesiredVisX()
-                        end
-                        if state.running then render() end
-                    elseif code == KEY.z then
-                        doUndo(); render()
-                    elseif code == KEY.y then
-                        doRedo(); render()
-                    end
-                else
-                    if code == KEY.enter or code == KEY.numPadEnter then
-                        state.statusMsg = nil; insertNewLine(); render()
-                    elseif code == KEY.tab then
-                        state.statusMsg = nil; insertTab(); render()
-                    elseif code == KEY.backspace then
-                        state.statusMsg = nil; doBackspace(); render()
-                    elseif code == KEY.delete then
-                        state.statusMsg = nil; doDelete(); render()
-                    elseif code == KEY.left then
-                        state.statusMsg = nil
-                        if state.cx > 1 then
-                            state.cx = state.cx - 1
-                        elseif state.cy > 1 then
-                            state.cy = state.cy - 1
-                            state.cx = #state.lines[state.cy] + 1
-                        end
-                        updateDesiredVisX()
-                        render()
-                    elseif code == KEY.right then
-                        state.statusMsg = nil
-                        if state.cx <= #state.lines[state.cy] then
-                            state.cx = state.cx + 1
-                        elseif state.cy < #state.lines then
-                            state.cy = state.cy + 1
-                            state.cx = 1
-                        end
-                        updateDesiredVisX()
-                        render()
-                    elseif code == KEY.up then
-                        state.statusMsg = nil
-                        moveVertical(-1)
-                        render()
-                    elseif code == KEY.down then
-                        state.statusMsg = nil
-                        moveVertical(1)
-                        render()
-                    elseif code == KEY.home then
-                        local first = state.lines[state.cy]:find("%S")
-                        state.cx = (first and state.cx ~= first) and first or 1
-                        updateDesiredVisX()
-                        render()
-                    elseif code == KEY.endKey then
-                        state.cx = #state.lines[state.cy] + 1
-                        updateDesiredVisX()
-                        render()
-                    elseif code == KEY.pageUp then
-                        local step = math.max(1, getViewH() - 1)
-                        local textW = getTextW()
-                        state.scrollLine, state.scrollSub = stepVisualPos(
-                            state.scrollLine, state.scrollSub, -step, textW
-                        )
-                        moveVertical(-step)
-                        render()
-                    elseif code == KEY.pageDown then
-                        local step = math.max(1, getViewH() - 1)
-                        local textW = getTextW()
-                        state.scrollLine, state.scrollSub = stepVisualPos(
-                            state.scrollLine, state.scrollSub, step, textW
-                        )
-                        moveVertical(step)
-                        render()
-                    end
+                local status, action = resolveEditorKey(p, true)
+                if status == "matched" then
+                    applyEditorKeyAction(action)
+                elseif status == "error" then
+                    setStatus("Keymap input error: " .. tostring(action and action.message or "invalid event"), "e")
+                    render()
                 end
             end
         end

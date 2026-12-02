@@ -1,11 +1,12 @@
--- /lib/ui.lua | NyxOS Console UI Toolkit v1.4.1
--- Shared presentation primitives for applications using the NyxOS TTY service.
--- This library owns presentation only: it does not access syscalls, IPC, VFS,
--- peripheral APIs, process state, or global terminal objects.
+-- /lib/ui.lua | NyxOS Console UI Toolkit v1.6.2
 
 local M = {
-    version = "1.4.1",
+    version = "1.6.2",
+    apiVersion = 1,
 }
+
+local COMMAND_BAR_FOREGROUND = "f"
+local COMMAND_BAR_BACKGROUND = "0"
 
 local DEFAULT_THEME = {
     foreground = "0",
@@ -213,8 +214,6 @@ local function columnLayout(availableWidth, columns, requestedGap)
 
     if availableWidth <= 0 then return {}, gap end
 
-    -- Shrink lower-importance columns first, but never below their declared
-    -- minimum while an optional column can still be removed later.
     while totalWidth() > availableWidth do
         local candidate
         for _, column in ipairs(visible) do
@@ -231,8 +230,6 @@ local function columnLayout(availableWidth, columns, requestedGap)
         candidate.width = candidate.width - 1
     end
 
-    -- Optional columns are removed by descending hidePriority. The source
-    -- definitions remain untouched, so one layout cannot affect another.
     while totalWidth() > availableWidth do
         local candidateIndex, candidate
         for index, column in ipairs(visible) do
@@ -245,8 +242,6 @@ local function columnLayout(availableWidth, columns, requestedGap)
         table.remove(visible, candidateIndex)
     end
 
-    -- Last-resort fit for extremely narrow terminals: required columns are
-    -- compressed to one cell, then removed from the right only if necessary.
     while totalWidth() > availableWidth do
         local candidate
         for _, column in ipairs(visible) do
@@ -264,7 +259,6 @@ local function columnLayout(availableWidth, columns, requestedGap)
         visible[1].width = availableWidth
     end
 
-    -- Give remaining width to flexible columns, in proportion to their weight.
     local extra = math.max(0, availableWidth - totalWidth())
     if extra > 0 then
         local weightTotal = 0
@@ -501,9 +495,6 @@ function M.create(ttyApi, ttyId, options)
         return drawFullRow(row, text, style)
     end
 
-    -- Low-level, color-preserving row renderer for applications such as code
-    -- editors. Foreground/background may be a single color or one color per
-    -- character. It keeps TTY access and fallback handling inside this library.
     function ui:drawStyledRow(row, text, foreground, background)
         local width, height, sizeErr = getSize()
         if not width then return false, "TTY getSize failed: " .. tostring(sizeErr) end
@@ -754,8 +745,6 @@ function M.create(ttyApi, ttyId, options)
         return used, visible
     end
 
-    -- Render a determinate progress bar. The UI library owns drawing only;
-    -- callers own progress state, scheduling and event handling.
     function ui:drawProgress(row, label, value, maximum, options)
         options = type(options) == "table" and options or {}
         local width, _, sizeErr = getSize()
@@ -804,8 +793,6 @@ function M.create(ttyApi, ttyId, options)
         return drawSegmentsRow(row, segments, { fg = labelFg, bg = bg })
     end
 
-    -- Draw a bounded, non-interactive list. Selection and event handling stay
-    -- in the application; this component only renders the supplied model.
     function ui:drawList(row, items, options)
         options = type(options) == "table" and options or {}
         items = type(items) == "table" and items or {}
@@ -867,9 +854,583 @@ function M.create(ttyApi, ttyId, options)
         return self:drawList(row, items, menuOptions)
     end
 
-    -- Tabs are rendered as colored segments when blitRow() is available.
-    -- The setCursor()/write() fallback preserves geometry with per-segment
-    -- writes, without requiring an extended TTY contract.
+    function ui:drawViewport(row, items, offset, options)
+        options = type(options) == "table" and options or {}
+        items = type(items) == "table" and items or {}
+
+        local screenWidth, screenHeight, sizeErr = getSize()
+        if not screenWidth then
+            return false, "TTY getSize failed: " .. tostring(sizeErr)
+        end
+
+        row = toInteger(row, 1, 1)
+        local x = toInteger(options.x, 1, 1)
+        if row > screenHeight or x > screenWidth then
+            return false, "Viewport origin out of bounds"
+        end
+
+        local panelWidth = toInteger(options.width, screenWidth - x + 1, 1)
+        panelWidth = math.min(panelWidth, screenWidth - x + 1)
+        local availableRows = math.max(0, screenHeight - row + 1)
+        local maxRows = math.min(toInteger(options.maxRows, availableRows, 0), availableRows)
+        if maxRows <= 0 or panelWidth <= 0 then
+            return true, {
+                offset = 0, maxOffset = 0, totalRows = #items,
+                visibleRows = 0, contentWidth = panelWidth, scrollbar = false,
+            }
+        end
+
+        local totalRows = #items
+        local maxOffset = math.max(0, totalRows - maxRows)
+        offset = toInteger(offset, 0, 0)
+        offset = math.min(offset, maxOffset)
+
+        local useScrollbar = options.scrollbar ~= false and panelWidth >= 3
+        local gutterWidth = useScrollbar and 1 or 0
+        local contentWidth = math.max(1, panelWidth - gutterWidth)
+        local selectedIndex = toInteger(options.selectedIndex, 0, 0)
+        local defaultStyle = options.style
+
+        local function drawPartial(rowIndex, column, cellWidth, value, style)
+            local clean = padRight(value, cellWidth)
+            local fg, bg = styleColors(theme, style)
+            if column == 1 and cellWidth == screenWidth then
+                return drawFullRow(rowIndex, clean, { fg = fg, bg = bg })
+            end
+            if type(ttyApi.setCursor) ~= "function" or type(ttyApi.write) ~= "function" then
+                return false, "TTY partial rendering requires setCursor() and write()"
+            end
+            local cursorOK, cursorErr = safeTtyCall("setCursor", id, column, rowIndex)
+            if cursorOK ~= true then return false, cursorErr end
+            return safeTtyCall("write", id, clean, fg, bg)
+        end
+
+        local thumbHeight = 0
+        local thumbStart = 0
+        if useScrollbar and maxOffset > 0 then
+            thumbHeight = math.max(1, math.floor((maxRows * maxRows) / totalRows))
+            thumbHeight = math.min(maxRows, thumbHeight)
+            local travel = math.max(0, maxRows - thumbHeight)
+            thumbStart = 1 + (travel > 0 and math.floor((offset / maxOffset) * travel + 0.5) or 0)
+        end
+
+        for visibleRow = 1, maxRows do
+            local itemIndex = offset + visibleRow
+            local item = items[itemIndex]
+            local text = ""
+            local style = defaultStyle
+            if type(item) == "table" then
+                text = cleanText(item.text or item.label or item.name or item.title or "")
+                if itemIndex == selectedIndex or item.selected == true then
+                    style = { fg = theme.selectedForeground, bg = theme.selectedBackground }
+                elseif item.fg ~= nil or item.bg ~= nil then
+                    local fallbackFg = type(defaultStyle) == "table"
+                        and defaultStyle.fg or theme.foreground
+                    local fallbackBg = type(defaultStyle) == "table"
+                        and defaultStyle.bg or theme.background
+                    style = { fg = item.fg or fallbackFg, bg = item.bg or fallbackBg }
+                end
+            elseif item ~= nil then
+                text = cleanText(item)
+            end
+
+            local barChar = " "
+            local barStyle = { fg = theme.mutedForeground, bg = theme.background }
+            if useScrollbar and maxOffset > 0 then
+                barChar = "|"
+                if visibleRow >= thumbStart and visibleRow < thumbStart + thumbHeight then
+                    barChar = "#"
+                    barStyle = { fg = theme.accentForeground, bg = theme.background }
+                end
+            end
+
+            local rowNumber = row + visibleRow - 1
+            local drawOK, drawErr
+            if x == 1 and panelWidth == screenWidth then
+                local contentFg, contentBg = styleColors(theme, style)
+                local rowText = padRight(text, contentWidth)
+                local rowFg = string.rep(contentFg, contentWidth)
+                local rowBg = string.rep(contentBg, contentWidth)
+                if useScrollbar then
+                    local barFg, barBg = styleColors(theme, barStyle)
+                    rowText = rowText .. barChar
+                    rowFg = rowFg .. barFg
+                    rowBg = rowBg .. barBg
+                end
+                drawOK, drawErr = self:drawStyledRow(rowNumber, rowText, rowFg, rowBg)
+            else
+                drawOK, drawErr = drawPartial(rowNumber, x, contentWidth, text, style)
+                if drawOK == true and useScrollbar then
+                    drawOK, drawErr = drawPartial(rowNumber, x + panelWidth - 1, 1, barChar, barStyle)
+                end
+            end
+            if drawOK ~= true then
+                return false, drawErr or ("Could not draw viewport row " .. tostring(visibleRow))
+            end
+        end
+
+        return true, {
+            offset = offset,
+            maxOffset = maxOffset,
+            totalRows = totalRows,
+            visibleRows = maxRows,
+            contentWidth = contentWidth,
+            scrollbar = useScrollbar,
+            thumbStart = thumbStart,
+            thumbHeight = thumbHeight,
+        }
+    end
+
+    function ui:drawButtonBar(row, items, options)
+        options = type(options) == "table" and options or {}
+        items = type(items) == "table" and items or {}
+        local width, height, sizeErr = getSize()
+        if not width then return false, "TTY getSize failed: " .. tostring(sizeErr) end
+        row = toInteger(row, 1, 1)
+        if row > height then return false, "Row out of bounds" end
+
+        local x = toInteger(options.x, 1, 1)
+        if x > width then return false, "Button bar origin out of bounds" end
+        local available = math.min(toInteger(options.width, width - x + 1, 1), width - x + 1)
+        local gap = toInteger(options.gap, 1, 0)
+        local padding = toInteger(options.padding, 1, 0)
+        local normalized = {}
+        local totalLabels = 0
+        local buttonCount = 0
+
+        for index, item in ipairs(items) do
+            local isTable = type(item) == "table"
+            local label = buttonLabel(item)
+            local isStatic = isTable and item.static == true
+            local minimumLabel = isTable and toInteger(item.minLabelWidth, 1, 1) or 1
+            normalized[index] = {
+                id = isTable and (item.id or item.key or index) or index,
+                label = label,
+                static = isStatic,
+                disabled = isTable and item.disabled == true or false,
+                active = isTable and item.active == true or false,
+                style = isTable and item.style or nil,
+                minimumLabel = minimumLabel,
+            }
+            totalLabels = totalLabels + #label
+            if not isStatic then buttonCount = buttonCount + 1 end
+        end
+
+        local function measure()
+            return totalLabels + buttonCount * padding * 2 + math.max(0, #normalized - 1) * gap
+        end
+        local totalWidth = measure()
+
+        while totalWidth > available and gap > 0 do
+            gap = gap - 1
+            totalWidth = measure()
+        end
+        while totalWidth > available and padding > 0 do
+            padding = padding - 1
+            totalWidth = measure()
+        end
+        while totalWidth > available do
+            local candidate, candidateLength
+            for index, item in ipairs(normalized) do
+                if #item.label > item.minimumLabel
+                    and (not candidateLength or #item.label > candidateLength) then
+                    candidate, candidateLength = index, #item.label
+                end
+            end
+            if not candidate then
+                return false, "Button bar items do not fit the available width"
+            end
+            normalized[candidate].label = normalized[candidate].label:sub(1, candidateLength - 1)
+            totalLabels = totalLabels - 1
+            totalWidth = measure()
+        end
+
+        local align = options.align or "left"
+        local startX = x
+        if align == "center" then
+            startX = x + math.floor((available - totalWidth) / 2)
+        elseif align == "right" then
+            startX = x + available - totalWidth
+        end
+
+        local segments, bounds = {}, {}
+        local column = startX
+        for index, item in ipairs(normalized) do
+            if index > 1 and gap > 0 then
+                segments[#segments + 1] = {
+                    text = string.rep(" ", gap),
+                    style = { fg = theme.mutedForeground, bg = theme.background },
+                }
+                column = column + gap
+            end
+
+            local itemPadding = item.static and 0 or padding
+            local display = item.static and item.label
+                or (string.rep(" ", itemPadding) .. item.label .. string.rep(" ", itemPadding))
+            local itemWidth = #display
+            local style
+            if item.static then
+                style = item.style or { fg = theme.accentForeground, bg = theme.background }
+            elseif item.disabled then
+                style = { fg = theme.mutedForeground, bg = theme.background }
+            elseif item.active then
+                style = { fg = theme.selectedForeground, bg = theme.selectedBackground }
+            else
+                style = item.style or { fg = theme.buttonForeground, bg = theme.buttonBackground }
+            end
+            segments[#segments + 1] = { text = display, style = style }
+
+            if not item.static then
+                bounds[#bounds + 1] = {
+                    id = item.id,
+                    x1 = column,
+                    x2 = column + itemWidth - 1,
+                    y = row,
+                    disabled = item.disabled,
+                }
+            end
+            column = column + itemWidth
+        end
+
+        local drawOK, drawErr = drawSegmentsRow(row, segments, {
+            fg = theme.foreground, bg = theme.background,
+        })
+        if drawOK ~= true then return false, drawErr or "Could not draw button bar" end
+        return true, { row = row, x = startX, width = totalWidth, buttons = bounds }
+    end
+
+    function ui:layoutCommandBar(items, options)
+        if options ~= nil and type(options) ~= "table" then
+            return false, "Command bar options must be a table"
+        end
+        options = options or {}
+        if type(items) ~= "table" then
+            return false, "Command bar items must be an array"
+        end
+        local width, height, sizeErr = getSize()
+        if not width then return false, "TTY getSize failed: " .. tostring(sizeErr) end
+        if options.width ~= nil then
+            local requested = tonumber(options.width)
+            if not requested or requested ~= requested or requested % 1 ~= 0
+                or requested < 1 or requested > width then
+                return false, "Command bar width is outside the terminal bounds"
+            end
+            width = requested
+        end
+        local row = toInteger(options.row, height, 1)
+        if row > height then return false, "Row out of bounds" end
+
+        local itemCount, maximum = 0, 0
+        for key in pairs(items) do
+            if type(key) ~= "number" or key < 1 or key % 1 ~= 0 then
+                return false, "Command bar items must be a contiguous array"
+            end
+            itemCount = itemCount + 1
+            if key > maximum then maximum = key end
+        end
+        if itemCount ~= maximum then
+            return false, "Command bar items must be a contiguous array"
+        end
+
+        local normalized, normalizedIds = {}, {}
+        for index = 1, itemCount do
+            local source = items[index]
+            if type(source) ~= "table" then
+                return false, "Command bar item " .. tostring(index) .. " must be a table"
+            end
+            if source.label ~= nil and type(source.label) ~= "string" then
+                return false, "Command bar label must be a string"
+            end
+            if source.title ~= nil and type(source.title) ~= "string" then
+                return false, "Command bar title must be a string"
+            end
+            if source.shortcut ~= nil and type(source.shortcut) ~= "string" then
+                return false, "Command bar shortcut must be a string"
+            end
+            if source.hint ~= nil and type(source.hint) ~= "string" then
+                return false, "Command bar hint must be a string"
+            end
+            if source.compactLabel ~= nil and type(source.compactLabel) ~= "string" then
+                return false, "Command bar compactLabel must be a string"
+            end
+            if source.shortLabel ~= nil and type(source.shortLabel) ~= "string" then
+                return false, "Command bar shortLabel must be a string"
+            end
+            for _, booleanField in ipairs({ "static", "clickable", "disabled" }) do
+                if source[booleanField] ~= nil and type(source[booleanField]) ~= "boolean" then
+                    return false, "Command bar " .. booleanField .. " must be a boolean"
+                end
+            end
+            local label = cleanText(source.label or source.title or "")
+            local shortcut = cleanText(source.shortcut or source.hint or "")
+            local compactLabel = cleanText(source.compactLabel or source.shortLabel or "")
+            local function printableAscii(value)
+                for position = 1, #value do
+                    local byte = value:byte(position)
+                    if byte < 32 or byte > 126 then return false end
+                end
+                return true
+            end
+            if not printableAscii(label) or not printableAscii(shortcut)
+                or not printableAscii(compactLabel) then
+                return false, "Command bar text must use printable single-column ASCII"
+            end
+            if label == "" and shortcut == "" then
+                return false, "Command bar item " .. tostring(index) .. " needs a label or shortcut"
+            end
+            if source.action ~= nil and (type(source.action) ~= "string" or source.action == "") then
+                return false, "Command bar action must be a non-empty semantic action id"
+            end
+            if source.id ~= nil and (type(source.id) ~= "string" or source.id == "") then
+                return false, "Command bar id must be a non-empty string"
+            end
+            local itemId = source.id or tostring(index)
+            if normalizedIds[itemId] then
+                return false, "Duplicate command bar id: " .. itemId
+            end
+            normalizedIds[itemId] = true
+            if source.static == true and source.clickable == true then
+                return false, "A static command bar item cannot be clickable"
+            end
+            local priority = 50
+            if source.priority ~= nil then
+                priority = tonumber(source.priority)
+                if not priority or priority ~= priority
+                    or priority == math.huge or priority == -math.huge then
+                    return false, "Command bar priority must be a finite number"
+                end
+            end
+            normalized[index] = {
+                id = itemId,
+                action = source.action,
+                label = label,
+                shortcut = shortcut,
+                compactLabel = compactLabel ~= "" and compactLabel or label,
+                priority = priority,
+                static = source.static == true,
+                clickable = source.clickable == true,
+                disabled = source.disabled == true,
+            }
+        end
+
+        local preferredGap = toInteger(options.gap, 2, 0)
+        preferredGap = math.min(preferredGap, 8)
+        local align = options.align or "left"
+        if align ~= "left" and align ~= "center" and align ~= "right" then
+            return false, "Command bar align must be left, center or right"
+        end
+
+        local function fullText(item)
+            local keycap = item.shortcut ~= "" and ("[" .. item.shortcut .. "]") or ""
+            if keycap ~= "" and item.label ~= "" then return keycap .. " " .. item.label end
+            return keycap ~= "" and keycap or item.label
+        end
+        local function compactText(item)
+            local keycap = item.shortcut ~= "" and ("[" .. item.shortcut .. "]") or ""
+            if keycap ~= "" and item.compactLabel ~= "" then
+                return keycap .. " " .. item.compactLabel
+            end
+            return keycap ~= "" and keycap or item.compactLabel
+        end
+        local function keyOnlyText(item)
+            if item.shortcut ~= "" then return "[" .. item.shortcut .. "]" end
+            return item.compactLabel
+        end
+        local function measure(entries, gap)
+            local total = math.max(0, #entries - 1) * gap
+            for _, entry in ipairs(entries) do total = total + #entry.text end
+            return total
+        end
+
+        local visible, gap, mode = {}, preferredGap, "full"
+        local function tryAll(textFactory, candidateMode)
+            local entries = {}
+            for index, item in ipairs(normalized) do
+                entries[index] = { item = item, index = index, text = textFactory(item) }
+            end
+            for candidateGap = preferredGap, 0, -1 do
+                if measure(entries, candidateGap) <= width then
+                    return entries, candidateGap, candidateMode
+                end
+            end
+            return nil
+        end
+
+        if itemCount > 0 then
+            visible, gap, mode = tryAll(fullText, "full")
+            if not visible then visible, gap, mode = tryAll(compactText, "compact") end
+            if not visible then visible, gap, mode = tryAll(keyOnlyText, "keys") end
+        end
+
+        local hidden = {}
+        if not visible then
+            mode = "priority"
+            local ordered = {}
+            for index, item in ipairs(normalized) do
+                ordered[index] = { item = item, index = index }
+            end
+            table.sort(ordered, function(a, b)
+                if a.item.priority ~= b.item.priority then
+                    return a.item.priority > b.item.priority
+                end
+                return a.index < b.index
+            end)
+
+            local selected, selectedByIndex = {}, {}
+            local selectedWidth = 0
+            gap = math.min(preferredGap, 1)
+            for orderIndex, candidate in ipairs(ordered) do
+                local item = candidate.item
+                local optionsToTry = { compactText(item) }
+                local keyOnly = item.shortcut ~= "" and ("[" .. item.shortcut .. "]") or ""
+                if keyOnly ~= "" and keyOnly ~= optionsToTry[1] then
+                    optionsToTry[#optionsToTry + 1] = keyOnly
+                elseif keyOnly == "" then
+                    local short = item.compactLabel
+                    if #short > 5 then short = short:sub(1, 4) .. "." end
+                    if short ~= optionsToTry[1] then optionsToTry[#optionsToTry + 1] = short end
+                end
+
+                local remainingIfAdded = itemCount - (#selected + 1)
+                local overflowText = remainingIfAdded > 0 and ("+" .. tostring(remainingIfAdded)) or ""
+                local acceptedText = nil
+                for optionIndex = 1, #optionsToTry do
+                    local candidateText = optionsToTry[optionIndex]
+                    local separatorWidth = #selected > 0 and gap or 0
+                    local overflowWidth = overflowText ~= "" and (gap + #overflowText) or 0
+                    if selectedWidth + separatorWidth + #candidateText + overflowWidth <= width then
+                        acceptedText = candidateText
+                        break
+                    end
+                end
+                if acceptedText then
+                    selected[#selected + 1] = {
+                        item = item, index = candidate.index, text = acceptedText,
+                    }
+                    selectedByIndex[candidate.index] = true
+                    selectedWidth = selectedWidth + (#selected > 1 and gap or 0) + #acceptedText
+                end
+            end
+            table.sort(selected, function(a, b) return a.index < b.index end)
+            visible = selected
+            for index = 1, itemCount do
+                if not selectedByIndex[index] then
+                    hidden[#hidden + 1] = normalized[index].id
+                end
+            end
+
+            if #visible == 0 and #hidden > 0 then
+                gap = 0
+            end
+        end
+
+        local hiddenCount = #hidden
+        local overflowText = ""
+        if hiddenCount > 0 then
+            overflowText = width >= 2 and ("+" .. tostring(hiddenCount)) or "+"
+            if #overflowText > width then overflowText = "+" end
+            local visibleWidth = measure(visible, gap)
+            local needed = ( #visible > 0 and gap or 0 ) + #overflowText
+            if visibleWidth + needed > width then
+                while #visible > 0 and visibleWidth + needed > width do
+                    local removed = table.remove(visible)
+                    if removed and removed.index and removed.index > 0 then
+                        hidden[#hidden + 1] = normalized[removed.index].id
+                        hiddenCount = #hidden
+                    end
+                    overflowText = width >= 2 and ("+" .. tostring(hiddenCount)) or "+"
+                    if #overflowText > width then overflowText = "+" end
+                    visibleWidth = measure(visible, gap)
+                    needed = (#visible > 0 and gap or 0) + #overflowText
+                end
+            end
+        end
+
+        local commandEntries = {}
+        for _, entry in ipairs(visible) do commandEntries[#commandEntries + 1] = entry end
+        if overflowText ~= "" then
+            commandEntries[#commandEntries + 1] = { overflow = true, text = overflowText }
+        end
+        local totalWidth = measure(commandEntries, gap)
+        if totalWidth > width then
+            return false, "Internal command bar layout exceeded available width"
+        end
+        local startColumn = 1
+        if align == "center" then startColumn = math.floor((width - totalWidth) / 2) + 1
+        elseif align == "right" then startColumn = width - totalWidth + 1 end
+
+        local textChars, foregroundChars, backgroundChars = {}, {}, {}
+        for column = 1, width do
+            textChars[column] = " "
+            foregroundChars[column] = COMMAND_BAR_FOREGROUND
+            backgroundChars[column] = COMMAND_BAR_BACKGROUND
+        end
+        local buttons, visibleIds = {}, {}
+        local column = startColumn
+        local function put(value)
+            for offset = 1, #value do
+                if column > width then break end
+                textChars[column] = value:sub(offset, offset)
+                foregroundChars[column] = COMMAND_BAR_FOREGROUND
+                backgroundChars[column] = COMMAND_BAR_BACKGROUND
+                column = column + 1
+            end
+        end
+
+        for entryIndex, entry in ipairs(commandEntries) do
+            if entryIndex > 1 and gap > 0 then
+                put(string.rep(" ", gap))
+            end
+            if entry.overflow then
+                put(entry.text)
+            else
+                local item = entry.item
+                local start = column
+                local shownText = entry.text
+                put(shownText)
+                local finish = column - 1
+                visibleIds[#visibleIds + 1] = item.id
+                if item.clickable and not item.disabled then
+                    buttons[#buttons + 1] = {
+                        id = item.id, action = item.action,
+                        x1 = start, x2 = finish, y = row,
+                        disabled = item.disabled,
+                    }
+                end
+            end
+        end
+
+        return true, {
+            row = row,
+            x = startColumn,
+            width = totalWidth,
+            text = table.concat(textChars),
+            foreground = table.concat(foregroundChars),
+            background = table.concat(backgroundChars),
+            buttons = buttons,
+            visible = visibleIds,
+            hidden = hidden,
+            overflowCount = hiddenCount,
+            mode = mode,
+        }
+    end
+
+    function ui:drawCommandBar(row, items, options)
+        if options ~= nil and type(options) ~= "table" then
+            return false, "Command bar options must be a table"
+        end
+        options = options or {}
+        local layoutOptions = {}
+        for key, value in pairs(options) do layoutOptions[key] = value end
+        layoutOptions.row = row
+        local layoutOK, layout = self:layoutCommandBar(items, layoutOptions)
+        if layoutOK ~= true then return false, layout end
+        local drawOK, drawErr = self:drawStyledRow(layout.row,
+            layout.text, layout.foreground, layout.background)
+        if drawOK ~= true then return false, drawErr or "Could not draw command bar" end
+        return true, layout
+    end
+
     function ui:drawTabs(row, tabs, active, options)
         options = type(options) == "table" and options or {}
         tabs = type(tabs) == "table" and tabs or {}
@@ -990,9 +1551,13 @@ function M.create(ttyApi, ttyId, options)
             fg = theme.foreground, bg = theme.background,
         })
         if ok == false then return false, err end
+        local visibleFieldWidth = math.min(fieldWidth, math.max(1, width - #prefix - 2))
         return true, {
             cursorX = math.max(1, math.min(width, #prefix + 1 + cursorColumn)),
-            fieldWidth = math.min(fieldWidth, math.max(1, width - #prefix - 2)),
+            fieldWidth = visibleFieldWidth,
+            row = row,
+            fieldStart = #prefix + 2,
+            fieldEnd = math.min(width, #prefix + 1 + visibleFieldWidth),
         }
     end
 
@@ -1077,8 +1642,6 @@ function M.create(ttyApi, ttyId, options)
         end
         if #wrappedMessages == 0 then wrappedMessages[1] = "" end
 
-        -- Pack action chips into one or more rows. Narrow terminals stack
-        -- actions instead of clipping the final button or its hitbox.
         local buttonRows = {}
         if #buttons > 0 and innerWidth > 0 then
             local current, currentWidth = {}, 0
@@ -1109,9 +1672,6 @@ function M.create(ttyApi, ttyId, options)
         local buttonSeparatorRows = 0
         local compactActions = false
 
-        -- On short terminals, first try a one-row mnemonic strip (S/D/C).
-        -- This keeps every action visible instead of silently clipping the
-        -- final button when there is not enough vertical room for stacked rows.
         if showButtons and 4 + #buttonRows > maxPanelHeight then
             local compactRow = {}
             for index, button in ipairs(buttons) do

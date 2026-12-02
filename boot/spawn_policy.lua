@@ -1,5 +1,6 @@
 -- /boot/spawn_policy.lua | Pure process creation contract validation.
--- No scheduler, quota, filesystem, or process-table access is performed here.
+-- NYXOS-FILE id=spawn_policy kind=factory abi=2 build=nyxos-0.5.23
+
 return function(options)
     options = options or {}
     if type(options) ~= "table" then error("spawn policy options must be a table", 2) end
@@ -42,8 +43,9 @@ return function(options)
             return false, label .. " must be a plain stream handle"
         end
         if direction == "read" then
-            if type(stream.readLine) ~= "function" and type(stream.readAll) ~= "function" then
-                return false, label .. " must provide readLine() or readAll()"
+            if type(stream.read) ~= "function" and type(stream.readLine) ~= "function"
+                and type(stream.readAll) ~= "function" then
+                return false, label .. " must provide read(), readLine() or readAll()"
             end
         elseif type(stream.write) ~= "function" and type(stream.writeLine) ~= "function" then
             return false, label .. " must provide write() or writeLine()"
@@ -156,8 +158,6 @@ return function(options)
                 end
             end
             local inherited = parentCaps[capability] == true or parentCaps.root == true
-            -- Preserve delegation from manifests using the legacy mount name:
-            -- that legacy bit now means fs_unmount, never custom-driver mounting.
             if capability == "fs_unmount" and parentCaps.mount == true then
                 inherited = true
             end
@@ -178,8 +178,6 @@ return function(options)
             if isRoot then
                 normalized.limits = copiedLimits
             else
-                -- Preserve NyxOS's existing rule: unprivileged children inherit
-                -- the caller's effective quota profile; child overrides are ignored.
                 normalized.limits = context.parentLimits
             end
         elseif not isRoot then

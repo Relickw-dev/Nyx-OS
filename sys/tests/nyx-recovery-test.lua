@@ -55,7 +55,9 @@ assert(not sys.fs.exists(dst), "!")
 assert(sys.fs.exists(backup), "!")
 assert(sys.fs.exists(marker), "!")
 
-local recoveryOK, report = pcall(sys.fs.recover, "/", { scope = dir, maxEntries = 64, maxDepth = 4 })
+local recoveryOK, report = pcall(sys.fs.recover, "/", {
+    scope = dir, maxEntries = 64, maxDepth = 4, batchSize = 2,
+})
 
 assert(recoveryOK, "!")
 assert(type(report) == "table", "!")
@@ -81,7 +83,9 @@ local restored =
 
 if restored then
 
-    local ok2, report2 = pcall(sys.fs.recover, "/", { scope = dir, maxEntries = 64, maxDepth = 4 })
+    local ok2, report2 = pcall(sys.fs.recover, "/", {
+        scope = dir, maxEntries = 64, maxDepth = 4, batchSize = 2,
+    })
 
     local idempotent =
         ok2

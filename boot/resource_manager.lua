@@ -1,5 +1,5 @@
--- /boot/resource_manager.lua | NyxOS Resource Manager v0.2.8
--- Process-owned cleanup with retryable failures and a kernel orphan registry.
+-- /boot/resource_manager.lua | NyxOS Resource Manager v0.2.10
+-- NYXOS-FILE id=resource_manager kind=factory abi=2 build=nyxos-0.5.23
 
 return function(options)
     options = options or {}
@@ -13,13 +13,8 @@ return function(options)
         byKind = {},
         count = 0,
         closing = false,
+        retryCursor = 0,
     }
-
-    local function notifyCleanupError(owner, kind, label, err)
-        if type(onCleanupError) == "function" then
-            pcall(onCleanupError, owner, kind, label, tostring(err))
-        end
-    end
 
     local function addEntry(registry, entry)
         registry.entries[entry.id] = entry
@@ -44,6 +39,26 @@ return function(options)
         entry.releasing = false
     end
 
+    local function snapshotOwner(owner)
+        if type(owner) ~= "table" then
+            return { pid = nil, name = nil }
+        end
+        local pid = rawget(owner, "pid")
+        if type(pid) ~= "number" or pid ~= pid
+            or pid == math.huge or pid == -math.huge or pid % 1 ~= 0 then
+            pid = nil
+        end
+        local name = rawget(owner, "name")
+        if type(name) ~= "string" then name = nil end
+        return { pid = pid, name = name }
+    end
+
+    local function notifyCleanupError(owner, kind, label, err)
+        if type(onCleanupError) == "function" then
+            pcall(onCleanupError, snapshotOwner(owner), kind, label, tostring(err))
+        end
+    end
+
     local function makeEntry(registry, id, kind, cleanup, label, originOwner)
         return {
             id = id,
@@ -55,13 +70,13 @@ return function(options)
             attempts = 0,
             cleanupFailed = false,
             lastError = nil,
-            originalOwner = originOwner or registry.owner,
+            originalOwner = snapshotOwner(originOwner or registry.owner),
         }
     end
 
     function Manager.create(owner)
         return {
-            owner = owner,
+            owner = snapshotOwner(owner),
             nextId = 1,
             entries = {},
             byKind = {},
@@ -107,8 +122,6 @@ return function(options)
         if not entry or not entry.active then return false, "Resource already released" end
         if entry.releasing then return false, "Resource cleanup is already in progress" end
 
-        -- Keep the entry visible while its destructor runs. A failed cleanup
-        -- remains retryable, while the releasing guard prevents re-entrancy.
         entry.releasing = true
         entry.attempts = (entry.attempts or 0) + 1
         local ok, result, detail = pcall(entry.cleanup, reason or "released")
@@ -201,11 +214,29 @@ return function(options)
         table.sort(ids)
 
         local attempted, released, failed = 0, 0, 0
-        for i = 1, #ids do
-            if attempted >= limit then break end
-            attempted = attempted + 1
-            local ok = Manager.release(orphanRegistry, ids[i], "orphan retry")
-            if ok then released = released + 1 else failed = failed + 1 end
+        local count = #ids
+        if count == 0 then return released, failed, attempted end
+
+        local startIndex = 1
+        local cursor = orphanRegistry.retryCursor or 0
+        for i = 1, count do
+            if ids[i] > cursor then
+                startIndex = i
+                break
+            end
+        end
+
+        local visited = 0
+        while visited < count and attempted < limit do
+            local index = ((startIndex + visited - 1) % count) + 1
+            local id = ids[index]
+            visited = visited + 1
+            if orphanRegistry.entries[id] then
+                attempted = attempted + 1
+                orphanRegistry.retryCursor = id
+                local ok = Manager.release(orphanRegistry, id, "orphan retry")
+                if ok then released = released + 1 else failed = failed + 1 end
+            end
         end
         return released, failed, attempted
     end
@@ -213,6 +244,7 @@ return function(options)
     function Manager.orphanSnapshot()
         local out = {
             total = orphanRegistry.count,
+            retryCursor = orphanRegistry.retryCursor or 0,
             byKind = {},
             resources = {},
         }
@@ -236,6 +268,143 @@ return function(options)
         end
         table.sort(out.resources, function(a, b) return a.id < b.id end)
         return out
+    end
+
+    local function isPositiveInteger(value)
+        return type(value) == "number" and value == value
+            and value ~= math.huge and value ~= -math.huge
+            and value % 1 == 0 and value > 0
+    end
+
+    local function auditOwner(owner, label, errors)
+        if type(owner) ~= "table" then
+            errors[#errors + 1] = label .. " is not an owner snapshot"
+            return
+        end
+        local pid = rawget(owner, "pid")
+        if pid ~= nil and (not isPositiveInteger(pid) and pid ~= 0) then
+            errors[#errors + 1] = label .. " has an invalid PID"
+        end
+        local name = rawget(owner, "name")
+        if name ~= nil and type(name) ~= "string" then
+            errors[#errors + 1] = label .. " has an invalid name"
+        end
+    end
+
+    local function auditRegistry(registry)
+        local errors = {}
+        if type(registry) ~= "table" then
+            return { ok = false, errorCount = 1,
+                errors = { "Invalid resource registry" }, total = 0, byKind = {} }
+        end
+
+        local entriesValid = type(registry.entries) == "table"
+        local byKindValid = type(registry.byKind) == "table"
+        local entries = entriesValid and registry.entries or {}
+        local byKind = byKindValid and registry.byKind or {}
+        if not entriesValid then errors[#errors + 1] = "registry entries is not a table" end
+        if not byKindValid then errors[#errors + 1] = "registry byKind is not a table" end
+        if not isPositiveInteger(registry.nextId) then
+            errors[#errors + 1] = "registry nextId is not a positive integer"
+        end
+        auditOwner(registry.owner, "registry owner", errors)
+
+        local actualCount = 0
+        local actualByKind = {}
+        local maxId = 0
+
+        for id, entry in pairs(entries) do
+            actualCount = actualCount + 1
+            if isPositiveInteger(id) and id > maxId then maxId = id end
+            if not isPositiveInteger(id) then
+                errors[#errors + 1] = "resource entry has an invalid ID: " .. tostring(id)
+            end
+            if type(entry) ~= "table" then
+                errors[#errors + 1] = "resource entry " .. tostring(id) .. " is not a table"
+            else
+                if entry.id ~= id then
+                    errors[#errors + 1] = "resource entry key/id mismatch at " .. tostring(id)
+                end
+                if entry.active ~= true then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " is not active"
+                end
+                if type(entry.releasing) ~= "boolean" then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " has an invalid releasing flag"
+                end
+                if type(entry.kind) ~= "string" or entry.kind == "" then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " has an invalid kind"
+                else
+                    actualByKind[entry.kind] = (actualByKind[entry.kind] or 0) + 1
+                    local kindSet = byKind[entry.kind]
+                    if type(kindSet) ~= "table" or kindSet[id] ~= true then
+                        errors[#errors + 1] = "resource entry " .. tostring(id)
+                            .. " is missing from byKind[" .. entry.kind .. "]"
+                    end
+                end
+                if type(entry.cleanup) ~= "function" then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " has no cleanup function"
+                end
+                auditOwner(entry.originalOwner, "resource entry " .. tostring(id) .. " owner", errors)
+                if not isPositiveInteger(entry.attempts) and entry.attempts ~= 0 then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " has an invalid attempts count"
+                end
+                if type(entry.cleanupFailed) ~= "boolean" then
+                    errors[#errors + 1] = "resource entry " .. tostring(id) .. " has an invalid cleanupFailed flag"
+                end
+            end
+        end
+
+        for kind, kindSet in pairs(byKind) do
+            if type(kind) ~= "string" or kind == "" then
+                errors[#errors + 1] = "byKind contains an invalid kind key"
+            end
+            if type(kindSet) ~= "table" then
+                errors[#errors + 1] = "byKind entry " .. tostring(kind) .. " is not a table"
+            else
+                if next(kindSet) == nil then
+                    errors[#errors + 1] = "byKind contains an empty index for " .. tostring(kind)
+                end
+                for id, present in pairs(kindSet) do
+                    local entry = entries[id]
+                    if present ~= true or type(entry) ~= "table" or entry.kind ~= kind then
+                        errors[#errors + 1] = "stale byKind index for " .. tostring(kind)
+                            .. " resource " .. tostring(id)
+                    end
+                end
+            end
+        end
+
+        if not isPositiveInteger(registry.count) and registry.count ~= 0 then
+            errors[#errors + 1] = "registry count is not a non-negative integer"
+        end
+        if registry.count ~= actualCount then
+            errors[#errors + 1] = string.format(
+                "registry count mismatch (stored=%s computed=%d)",
+                tostring(registry.count), actualCount)
+        end
+        if isPositiveInteger(registry.nextId) and registry.nextId <= maxId then
+            errors[#errors + 1] = "registry nextId does not exceed existing resource IDs"
+        end
+        local reportedByKind = {}
+        for kind, count in pairs(actualByKind) do reportedByKind[kind] = count end
+        return {
+            ok = #errors == 0,
+            errorCount = #errors,
+            errors = errors,
+            total = actualCount,
+            storedTotal = registry.count,
+            byKind = reportedByKind,
+            closing = registry.closing == true,
+            owner = snapshotOwner(registry.owner),
+        }
+    end
+
+    function Manager.audit(registry)
+        return auditRegistry(registry)
+    end
+
+    function Manager.auditOrphans()
+        return auditRegistry(orphanRegistry)
     end
 
     function Manager.counts(registry)

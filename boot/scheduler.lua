@@ -1,7 +1,5 @@
 -- /boot/scheduler.lua | NyxOS Ready Queue Scheduler v0.3.0
--- Three indexed FIFO queues with deterministic priority aging. Queue nodes are
--- linked and removed immediately on cancellation/reprioritization, so stale
--- entries cannot accumulate under repeated priority changes.
+-- NYXOS-FILE id=scheduler kind=factory abi=2 build=nyxos-0.5.23
 
 return function(options)
     if options ~= nil and type(options) ~= "table" then
@@ -63,8 +61,6 @@ return function(options)
         if entry.priority == PRIORITY_REALTIME then return PRIORITY_REALTIME end
         local waited = math.max(0, now - entry.queuedAt)
         local promotions = math.floor(waited / agingInterval)
-        -- REALTIME is reserved for explicitly privileged work. Aging may
-        -- promote NORMAL/IDLE work, but must never grant the REALTIME class.
         return math.max(PRIORITY_NORMAL, entry.priority - promotions)
     end
 
@@ -86,9 +82,6 @@ return function(options)
     end
 
     local function insert(queue, entry)
-        -- Enqueue is normally O(1), because monotonic uptime means a new item
-        -- belongs at the tail. Reprioritization retains queue age and therefore
-        -- uses a bounded ordered insertion when moving between priority queues.
         local tail = queue.tail
         if not tail or before(tail, entry) then
             entry.prev = tail

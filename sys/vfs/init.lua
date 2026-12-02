@@ -1,8 +1,9 @@
 -- /sys/vfs/init.lua | NyxOS Virtual File System v0.2.9 (Mount-aware Recovery)
+-- NYXOS-FILE id=vfs_bootstrap kind=chunk abi=2 build=nyxos-0.5.23
 local ctx = ...
 local hostFs = ctx.hostFs
 
-local TMPFS_MAX_BYTES = 262144 -- 256 KB cota anti-OOM pentru /tmp
+local TMPFS_MAX_BYTES = 262144
 local CORE_MOUNTS = {
     ["/"]     = true,
     ["/tmp"]  = true,
@@ -14,9 +15,11 @@ local REQUIRED_DRIVER_METHODS = {
 }
 local VALID_MODES = {
     r = true, rb = true, w = true, wb = true, a = true, ab = true,
+    ["r+"] = true, ["w+"] = true, ["r+b"] = true, ["w+b"] = true,
 }
 
 local mounts = {}
+local nextMountId = 1
 local coreLocked = false
 local lastRecovery = { scanned = 0, restored = 0, preserved = 0, ambiguous = 0,
     failed = 0, incomplete = false, issues = {}, mounts = {} }
@@ -97,11 +100,42 @@ local function createHostDriver(rootPrefix, vfsMountPath)
         return rel == "" and mountBase or (mountBase .. "/" .. rel)
     end
 
+    local function isNativeDriveRoot(vfsPath)
+        if mountBase ~= "/" or type(vfsPath) ~= "string" or vfsPath == "/" then
+            return false
+        end
+        if vfsPath:find("/", 2, true) then return false end
+        local mountName = vfsPath:match("^/([^/]+)$")
+        if not mountName or not mountName:match("^disk%d*$") then return false end
+
+        if type(hostFs.isDriveRoot) == "function" then
+            local ok, isRoot = pcall(hostFs.isDriveRoot, vfsPath)
+            if ok and isRoot == true then return true end
+        end
+
+        if type(hostFs.getDrive) == "function" then
+            local rootOk, rootDrive = pcall(hostFs.getDrive, "/")
+            local pathOk, pathDrive = pcall(hostFs.getDrive, vfsPath)
+            return rootOk and pathOk
+                and type(rootDrive) == "string" and type(pathDrive) == "string"
+                and pathDrive ~= rootDrive and pathDrive ~= "rom"
+        end
+        return false
+    end
+
+    local function isNativeDrivePath(rel)
+        if mountBase ~= "/" then return false end
+        local vfsPath = mapVfsPath(rel)
+        local firstSegment = vfsPath:match("^/([^/]+)")
+        return firstSegment ~= nil and isNativeDriveRoot("/" .. firstSegment)
+    end
+
     local function isHiddenByMount(rel)
         local vfsPath = mapVfsPath(rel)
         if vfsPath == "/rom" or vfsPath:sub(1, 5) == "/rom/" then
             return true
         end
+        if isNativeDrivePath(rel) then return true end
         for _, mountInfo in ipairs(mounts) do
             if mountInfo.path ~= mountBase and mountInfo.path == vfsPath then
                 return true
@@ -110,9 +144,38 @@ local function createHostDriver(rootPrefix, vfsMountPath)
         return false
     end
 
-    local function recover(maxEntries, maxDepth, scopeRel)
+    local function recover(maxEntries, maxDepth, scopeRel, control)
+        if type(control) ~= "table" or type(control.yieldStep) ~= "function"
+            or type(control.atomicSection) ~= "function" or type(control.token) ~= "table" then
+            error("VFS host recovery requires explicit token, yieldStep and atomicSection controls", 2)
+        end
         maxEntries = math.max(1, math.min(16384, math.floor(tonumber(maxEntries) or 4096)))
         maxDepth = math.max(1, math.min(64, math.floor(tonumber(maxDepth) or 24)))
+        local batchSize = math.max(1, math.min(256, math.floor(tonumber(control.batchSize) or 64)))
+        local batchWork = 0
+        local function checkpoint()
+            if control.token.cancelled == true then error("VFS recovery cancelled", 0) end
+            if type(control.isOwnerAlive) == "function" and control.ownerPid ~= nil then
+                local aliveOk, alive = pcall(control.isOwnerAlive, control.ownerPid)
+                if not aliveOk or alive ~= true then
+                    control.token.cancelled = true
+                    error("VFS recovery owner is no longer active", 0)
+                end
+            end
+            batchWork = batchWork + 1
+            if batchWork >= batchSize then
+                batchWork = 0
+                control.yieldStep()
+                if control.token.cancelled == true then error("VFS recovery cancelled", 0) end
+            end
+        end
+        local function atomicHost(method, ...)
+            local args = table.pack(...)
+            local fn = hostFs[method]
+            return control.atomicSection(function()
+                return fn(table.unpack(args, 1, args.n))
+            end)
+        end
         local report = {
             scanned = 0, restored = 0, preserved = 0, ambiguous = 0,
             failed = 0, incomplete = false, issues = {},
@@ -128,10 +191,6 @@ local function createHostDriver(rootPrefix, vfsMountPath)
             end
         end
 
-        -- A scoped recovery is used by diagnostics and maintenance operations
-        -- which must not inspect or mutate unrelated files on the same mount.
-        -- The caller supplies a mount-relative path; reject malformed paths
-        -- rather than silently falling back to a full-mount scan.
         if scopeRel ~= nil then
             local invalidScope = type(scopeRel) ~= "string"
                 or (type(scopeRel) == "string" and scopeRel:sub(1, 1) == "/")
@@ -191,7 +250,12 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                 return false, false, detail, "marker_read_failed"
             end
 
-            local readOk, data = pcall(function() return handle.readAll() end)
+            -- The transaction marker has a fixed 16-byte format. Read at most
+            -- 17 bytes so a corrupt/hostile marker can never force readAll().
+            local readOk, data = pcall(function()
+                if type(handle.read) ~= "function" then error("Marker handle has no bounded read()", 0) end
+                return handle.read(17) or ""
+            end)
             local closeOk, closeResult = pcall(function() return handle.close() end)
             if not readOk then
                 return false, false, data, "marker_read_failed"
@@ -218,10 +282,6 @@ local function createHostDriver(rootPrefix, vfsMountPath)
             else
                 for _, name in ipairs(names) do
                     local rel = item.rel == "" and tostring(name) or (item.rel .. "/" .. tostring(name))
-                    -- A host driver can see the backing directory hidden below
-                    -- a VFS mount. Never inspect or mutate that path from the
-                    -- parent filesystem's recovery pass; its own mount driver
-                    -- is scanned separately by the VFS recovery coordinator.
                     if not isHiddenByMount(rel) then
                         if report.scanned >= maxEntries then
                             report.incomplete = true
@@ -229,6 +289,7 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                             break
                         end
                         report.scanned = report.scanned + 1
+                        checkpoint()
 
                         local fullPath = mapPath(rel)
                         local okDir, isDir = pcall(hostFs.isDir, fullPath)
@@ -267,10 +328,6 @@ local function createHostDriver(rootPrefix, vfsMountPath)
             if report.incomplete then break end
         end
 
-        -- Recovery is a transaction-wide decision: if the inventory is
-        -- incomplete, a second backup may be hidden beyond the scan budget or
-        -- behind an inaccessible directory. Do not restore or delete markers
-        -- from a partial inventory; let an administrator rerun a full scan.
         if report.incomplete then
             addIssue("recovery_not_applied", mapPath(startRel),
                 "Filesystem scan was incomplete; no recovery mutations were applied")
@@ -282,6 +339,7 @@ local function createHostDriver(rootPrefix, vfsMountPath)
         table.sort(destinations)
 
         for _, destination in ipairs(destinations) do
+            checkpoint()
             local group = groups[destination]
             table.sort(group.backups)
             table.sort(group.markers, function(a, b) return a.rel < b.rel end)
@@ -301,6 +359,7 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                 local backupPath = mapPath(backupRel)
                 local matchingMarker = nil
                 for _, marker in ipairs(group.markers) do
+                    checkpoint()
                     if marker.backup == backupRel then
                         matchingMarker = marker
                         break
@@ -323,12 +382,10 @@ local function createHostDriver(rootPrefix, vfsMountPath)
 
                 if matchingMarker and markerValid then
                     if destinationExists then
-                        -- Never overwrite a live destination during recovery.
-                        -- Preserve the backup for explicit administrator review.
                         report.preserved = report.preserved + 1
                         if markerValid then
                             local markerPath = mapPath(matchingMarker.rel)
-                            local delOk, delResult = pcall(hostFs.delete, markerPath)
+                            local delOk, delResult = pcall(atomicHost, "delete", markerPath)
                             if not delOk or delResult == false then
                                 report.failed = report.failed + 1
                                 addIssue("marker_cleanup_failed", markerPath, delResult)
@@ -345,12 +402,12 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                             report.failed = report.failed + 1
                             addIssue("restore_parent_missing", parentPath, parentIsDir)
                         else
-                            local moveOk, moveResult = pcall(hostFs.move, backupPath, destinationPath)
+                            local moveOk, moveResult = pcall(atomicHost, "move", backupPath, destinationPath)
                             if moveOk and moveResult ~= false then
                                 report.restored = report.restored + 1
                                 if matchingMarker and markerValid then
                                     local markerPath = mapPath(matchingMarker.rel)
-                                    local delOk, delResult = pcall(hostFs.delete, markerPath)
+                                    local delOk, delResult = pcall(atomicHost, "delete", markerPath)
                                     if not delOk or delResult == false then
                                         report.failed = report.failed + 1
                                         addIssue("marker_cleanup_failed", markerPath, delResult)
@@ -364,9 +421,6 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                         end
                     end
                 elseif not matchingMarker then
-                    -- Backups from pre-0.2.6 versions have no transaction
-                    -- marker. They may be user-created files with the same
-                    -- suffix, so preserve them for explicit manual review.
                     report.preserved = report.preserved + 1
                     addIssue("legacy_backup_unmarked", backupPath,
                         "No NyxOS transaction marker; automatic restore skipped")
@@ -374,13 +428,10 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                     report.preserved = report.preserved + 1
                 end
             elseif #group.markers > 0 then
-                -- A marker without its backup is normally stale after a
-                -- completed transaction. If the destination is also absent,
-                -- retain the marker as evidence instead of erasing the only
-                -- remaining indication of an interrupted/lost transaction.
                 local destinationExistsOk, destinationExistsForMarker =
                     pcall(hostFs.exists, destinationPath)
                 for _, marker in ipairs(group.markers) do
+                    checkpoint()
                     local markerPath = mapPath(marker.rel)
                     local readable, valid, markerDetail, issueKind = readTransactionMarker(marker.rel)
                     if issueKind then
@@ -398,13 +449,9 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                         addIssue("transaction_marker_preserved", markerPath,
                             "Could not determine whether destination exists")
                     elseif not readable then
-                        -- Never delete a marker if it could not be read and
-                        -- closed successfully: its validity is unknown.
                         report.preserved = report.preserved + 1
                     elseif valid and destinationExistsForMarker then
-                        -- The destination exists and no backup remains: there
-                        -- is no file to restore, so remove only the valid marker.
-                        local delOk, delResult = pcall(hostFs.delete, markerPath)
+                        local delOk, delResult = pcall(atomicHost, "delete", markerPath)
                         if not delOk or delResult == false then
                             report.failed = report.failed + 1
                             report.preserved = report.preserved + 1
@@ -427,29 +474,63 @@ local function createHostDriver(rootPrefix, vfsMountPath)
     end
 
     return {
-        exists  = function(rel) return hostFs.exists(mapPath(rel)) end,
-        isDir   = function(rel) return hostFs.isDir(mapPath(rel)) end,
+        exists  = function(rel)
+            if isNativeDrivePath(rel) then return false end
+            return hostFs.exists(mapPath(rel))
+        end,
+        isDir   = function(rel)
+            if isNativeDrivePath(rel) then return false end
+            return hostFs.isDir(mapPath(rel))
+        end,
         list    = function(rel)
+            if isNativeDrivePath(rel) then
+                return nil, "Native drive mounts are exposed under /mnt"
+            end
             local ok, res = pcall(hostFs.list, mapPath(rel))
             if not ok then return nil, tostring(res) end
+            if type(res) ~= "table" then return nil, "Host filesystem returned an invalid directory listing" end
+
+            if mountBase == "/" then
+                local filtered = {}
+                for _, name in ipairs(res) do
+                    local childRel = rel == "" and tostring(name)
+                        or (rel .. "/" .. tostring(name))
+                    if not isNativeDrivePath(childRel) then
+                        filtered[#filtered + 1] = name
+                    end
+                end
+                return filtered
+            end
             return res
         end,
         open    = function(rel, mode)
+            if isNativeDrivePath(rel) then
+                return nil, "Native drive mounts are exposed under /mnt"
+            end
             local ok, h, err = pcall(hostFs.open, mapPath(rel), mode)
             if not ok then return nil, tostring(h) end
             return h, err
         end,
         makeDir = function(rel)
+            if isNativeDrivePath(rel) then
+                return false, "Native drive mounts are exposed under /mnt"
+            end
             local ok, err = pcall(hostFs.makeDir, mapPath(rel))
             if not ok then return false, tostring(err) end
             return true
         end,
         delete  = function(rel)
+            if isNativeDrivePath(rel) then
+                return false, "Native drive mounts are exposed under /mnt"
+            end
             local ok, err = pcall(hostFs.delete, mapPath(rel))
             if not ok then return false, tostring(err) end
             return true
         end,
         replace = function(srcRel, dstRel)
+            if isNativeDrivePath(srcRel) or isNativeDrivePath(dstRel) then
+                return false, "Native drive mounts are exposed under /mnt"
+            end
             if type(hostFs.move) ~= "function" then
                 return false, "Host filesystem does not support move"
             end
@@ -475,9 +556,6 @@ local function createHostDriver(rootPrefix, vfsMountPath)
                 end
                 if not backupPath then return false, "Cannot reserve a backup path" end
 
-                -- Persist a small intent marker before moving the destination.
-                -- Recovery uses it to distinguish NyxOS backups from arbitrary
-                -- user files and can safely restore an absent destination.
                 local markerOk, markerHandle, markerErr = pcall(hostFs.open, markerPath, "w")
                 if not markerOk or not markerHandle then
                     return false, "Cannot create replace transaction marker: " .. tostring(markerErr or markerHandle)
@@ -524,9 +602,7 @@ local function createHostDriver(rootPrefix, vfsMountPath)
             return false, "Replace failed: " .. installErr
         end,
         recover = recover,
-        -- Optional, read-only mount diagnostics. Host filesystem APIs are
-        -- queried defensively: a detached/unsupported mount must not make
-        -- the VFS mount inventory fail.
+
         stats = function()
             local rootPath = mapPath("")
             local out = { kind = "host" }
@@ -669,8 +745,6 @@ local function createTmpfsDriver()
             if not dstParent then return false, "Destination parent not found" end
             if dstNode and dstNode.kind ~= "file" then return false, "Destination is not a file" end
 
-            -- Materialize all accepted writes before changing directory entries.
-            -- Both operations are in-memory and cannot yield between updates.
             syncNode(srcNode)
             if dstNode then
                 syncNode(dstNode)
@@ -717,10 +791,7 @@ local function createTmpfsDriver()
                         error("File was removed or replaced", 3)
                     end
                     if #chunk == 0 then return end
-                    -- Reserve quota globally when accepting writes. Pending data
-                    -- is shared by all handles of this node and committed by
-                    -- flush/close/read, avoiding quadratic string concatenation
-                    -- while preventing independent handles from overcommitting.
+
                     if (usedBytes + pendingBytes + #chunk) > TMPFS_MAX_BYTES then
                         error("Out of space in /tmp (" .. TMPFS_MAX_BYTES .. "B limit)", 3)
                     end
@@ -754,8 +825,6 @@ local function createTmpfsDriver()
                         if traverse(rel) == fileNode then
                             syncNode(fileNode)
                         else
-                            -- A deleted/replaced file is no longer addressable;
-                            -- release any uncommitted quota held by its node.
                             pendingBytes = math.max(0, pendingBytes - (fileNode.pendingLen or 0))
                             fileNode.pendingChunks = {}
                             fileNode.pendingLen = 0
@@ -767,8 +836,6 @@ local function createTmpfsDriver()
             end
             return nil, "Unsupported mode: " .. tostring(mode)
         end,
-        -- Report accepted bytes, including writes which are still pending in
-        -- open handles, so monitoring agrees with the quota enforced by append().
         stats = function()
             local used = usedBytes + pendingBytes
             return {
@@ -1069,13 +1136,48 @@ local function sortMounts()
     table.sort(mounts, function(a, b) return #a.path > #b.path end)
 end
 
+local function cancelRecoveryTokenInternal(token, reason)
+    if type(token) ~= "table" then return 0 end
+    token.cancelled = true
+    token.cancelReason = type(reason) == "string" and reason:sub(1, 160) or "cancelled"
+    local cleared = 0
+    for _, mountInfo in ipairs(mounts) do
+        if mountInfo.recoveryToken == token then
+            mountInfo.recoveryToken = nil
+            mountInfo.recoveryOwnerPid = nil
+            mountInfo.recoveryOwnerAlive = nil
+            cleared = cleared + 1
+        end
+    end
+    return cleared
+end
+
+local function pathContains(parent, child)
+    if parent == "/" then return child:sub(1, 1) == "/" end
+    return child == parent or child:sub(1, #parent + 1) == parent .. "/"
+end
+
+local function refreshRecoveryLock(mountInfo)
+    if mountInfo.recoveryToken ~= nil and mountInfo.recoveryOwnerPid ~= nil
+        and type(mountInfo.recoveryOwnerAlive) == "function" then
+        local ok, alive = pcall(mountInfo.recoveryOwnerAlive, mountInfo.recoveryOwnerPid)
+        if not ok or alive ~= true then
+            cancelRecoveryTokenInternal(mountInfo.recoveryToken, "recovery owner exited")
+        end
+    end
+    return mountInfo.recoveryToken ~= nil
+end
+
 local function lookup(absPath)
     for _, m in ipairs(mounts) do
         if m.path == "/" then
+            if refreshRecoveryLock(m) then return nil, "", m end
             return m.driver, absPath:sub(2), m
         elseif absPath == m.path then
+            if refreshRecoveryLock(m) then return nil, "", m end
             return m.driver, "", m
         elseif absPath:sub(1, #m.path + 1) == m.path .. "/" then
+            if refreshRecoveryLock(m) then return nil, "", m end
             return m.driver, absPath:sub(#m.path + 2), m
         end
     end
@@ -1138,7 +1240,7 @@ local function validateDriver(driver)
     return true
 end
 
-local function mount(target, fstype, driver)
+local function mountInternal(target, fstype, driver, returnIdentity, expectedMountId)
     if type(target) ~= "string" or #target == 0 then
         return false, "Invalid mount target"
     end
@@ -1156,7 +1258,6 @@ local function mount(target, fstype, driver)
     end
 
     if coreLocked and norm ~= "/" then
-        -- Verificam ca niciun prefix parinte si nici tinta nu sunt fisiere obisnuite
         local cur = ""
         for seg in norm:gmatch("[^/]+") do
             cur = cur .. "/" .. seg
@@ -1166,15 +1267,56 @@ local function mount(target, fstype, driver)
         end
     end
 
+    if expectedMountId ~= nil then
+        local currentMount
+        for i = #mounts, 1, -1 do
+            if mounts[i].path == norm then
+                currentMount = mounts[i]
+                break
+            end
+        end
+        if currentMount and refreshRecoveryLock(currentMount) then
+            return false, "Recovery in progress"
+        end
+        if expectedMountId == false then
+            if currentMount then return false, "Mount point occupied" end
+        elseif type(expectedMountId) ~= "number" or expectedMountId < 1
+            or expectedMountId % 1 ~= 0 or expectedMountId == math.huge then
+            return false, "Invalid expected mount identity"
+        elseif not currentMount or currentMount.id ~= expectedMountId then
+            return false, "Mount ownership changed"
+        end
+    end
+
+    for _, existingMount in ipairs(mounts) do
+        if refreshRecoveryLock(existingMount)
+            and (pathContains(existingMount.path, norm) or pathContains(norm, existingMount.path)) then
+            if existingMount.recoveryOwnerPid ~= nil then
+                cancelRecoveryTokenInternal(existingMount.recoveryToken,
+                    "mount topology changed during process recovery")
+            else
+                return false, "Recovery in progress"
+            end
+        end
+    end
+    local mountId = nextMountId
+    nextMountId = nextMountId + 1
+    local record = { id = mountId, path = norm, fstype = fstype, driver = driver,
+        recoveryToken = nil, recoveryOwnerPid = nil, recoveryOwnerAlive = nil }
     for i = #mounts, 1, -1 do
         if mounts[i].path == norm then table.remove(mounts, i) end
     end
-    mounts[#mounts + 1] = { path = norm, fstype = fstype, driver = driver }
+    mounts[#mounts + 1] = record
     sortMounts()
+    if returnIdentity == true then return true, mountId end
     return true
 end
 
-local function unmount(target)
+local function mount(target, fstype, driver)
+    return mountInternal(target, fstype, driver)
+end
+
+local function unmountInternal(target, expectedMountId)
     if type(target) ~= "string" or #target == 0 then
         return false, "Invalid unmount target"
     end
@@ -1182,13 +1324,34 @@ local function unmount(target)
     if CORE_MOUNTS[norm] then
         return false, "Cannot unmount core filesystem: " .. norm
     end
+    for _, mountInfo in ipairs(mounts) do
+        if refreshRecoveryLock(mountInfo)
+            and (pathContains(mountInfo.path, norm) or pathContains(norm, mountInfo.path)) then
+            if mountInfo.recoveryOwnerPid ~= nil then
+                cancelRecoveryTokenInternal(mountInfo.recoveryToken,
+                    "mount topology changed during process recovery")
+            else
+                return false, "Recovery in progress"
+            end
+        end
+    end
     for i = #mounts, 1, -1 do
         if mounts[i].path == norm then
+            if refreshRecoveryLock(mounts[i]) then
+                return false, "Recovery in progress"
+            end
+            if expectedMountId ~= nil and mounts[i].id ~= expectedMountId then
+                return false, "Mount ownership changed"
+            end
             table.remove(mounts, i)
             return true
         end
     end
     return false, "Mount not found"
+end
+
+local function unmount(target)
+    return unmountInternal(target)
 end
 
 mount("/", "hostfs", createHostDriver("", "/"))
@@ -1216,38 +1379,121 @@ return {
     mountHostSubdir = function(target, hostSubdir)
         return mount(target, "diskfs", createHostDriver(hostSubdir, target))
     end,
-    -- recover(target, options): options.scope limits scanning and mutations
-    -- to a directory inside the selected mount. Without scope, full-mount
-    -- recovery retains the boot-time behavior.
-    recover = function(target, options)
+    mountHostSubdirOwned = function(target, hostSubdir, expectedMountId)
+        if expectedMountId ~= false and (type(expectedMountId) ~= "number"
+            or expectedMountId < 1 or expectedMountId % 1 ~= 0
+            or expectedMountId == math.huge) then
+            return false, "Invalid expected mount identity"
+        end
+        return mountInternal(target, "diskfs", createHostDriver(hostSubdir, target), true, expectedMountId)
+    end,
+    unmountOwned = function(target, expectedMountId)
+        if type(expectedMountId) ~= "number" or expectedMountId < 1
+            or expectedMountId % 1 ~= 0 or expectedMountId == math.huge then
+            return false, "Invalid expected mount identity"
+        end
+        return unmountInternal(target, expectedMountId)
+    end,
+    setRecoveryPending = function(target, expectedMountId, token, ownerPid, isOwnerAlive)
+        if type(target) ~= "string" or #target == 0 or type(token) ~= "table" then
+            return false, "Invalid recovery lock arguments"
+        end
+        local wanted = resolve(target, "/")
+        for _, mountInfo in ipairs(mounts) do
+            if mountInfo.path == wanted then
+                if expectedMountId ~= nil and mountInfo.id ~= expectedMountId then
+                    return false, "Mount ownership changed"
+                end
+                if refreshRecoveryLock(mountInfo) and mountInfo.recoveryToken ~= token then
+                    return false, "Recovery already in progress"
+                end
+                mountInfo.recoveryToken = token
+                mountInfo.recoveryOwnerPid = ownerPid
+                mountInfo.recoveryOwnerAlive = isOwnerAlive
+                return true
+            end
+        end
+        return false, "Mount not found"
+    end,
+    cancelRecovery = function(token, reason)
+        return cancelRecoveryTokenInternal(token, reason) > 0
+    end,
+    recover = function(target, options, control)
         if type(target) == "table" and options == nil then
             options = target
             target = nil
         end
         options = options or {}
-        if type(options) ~= "table" then
-            error("VFS recover options must be a table", 2)
+        if type(options) ~= "table" or getmetatable(options) ~= nil then
+            error("VFS recover options must be a plain table", 2)
         end
-
+        if type(control) ~= "table" or getmetatable(control) ~= nil
+            or type(control.token) ~= "table" or type(control.yieldStep) ~= "function"
+            or type(control.atomicSection) ~= "function" then
+            error("VFS recover requires explicit token, yieldStep and atomicSection controls", 2)
+        end
+        local token = control.token
+        if token.cancelled == true then error("VFS recovery cancelled", 2) end
         local wanted = target and resolve(target, "/") or nil
         local scopePath = nil
         if options.scope ~= nil then
             if type(options.scope) ~= "string" or options.scope == "" then
                 error("VFS recovery scope must be a non-empty path", 2)
             end
-            if not wanted then
-                error("VFS recovery scope requires an explicit mount target", 2)
-            end
+            if not wanted then error("VFS recovery scope requires an explicit mount target", 2) end
             scopePath = resolve(options.scope, "/")
         end
-
         local aggregate = {
             scanned = 0, restored = 0, preserved = 0, ambiguous = 0,
             failed = 0, incomplete = false, issues = {}, mounts = {},
         }
+        local candidates = {}
         for _, mountInfo in ipairs(mounts) do
             if type(mountInfo.driver.recover) == "function"
                 and (wanted == nil or wanted == mountInfo.path) then
+                candidates[#candidates + 1] = mountInfo
+            end
+        end
+        local locked = {}
+        local function releaseLocks()
+            for i = 1, #locked do
+                local m = locked[i]
+                if m.recoveryToken == token then
+                    m.recoveryToken = nil
+                    m.recoveryOwnerPid = nil
+                    m.recoveryOwnerAlive = nil
+                end
+            end
+        end
+        for _, mountInfo in ipairs(candidates) do
+            if refreshRecoveryLock(mountInfo) and mountInfo.recoveryToken ~= token then
+                aggregate.failed = aggregate.failed + 1
+                aggregate.incomplete = true
+                aggregate.issues[#aggregate.issues + 1] = {
+                    kind = "recovery_busy", path = mountInfo.path,
+                    detail = "Another recovery owns this mounted filesystem",
+                }
+                releaseLocks()
+                lastRecovery = copyRecoveryReport(aggregate)
+                return copyRecoveryReport(aggregate)
+            end
+            mountInfo.recoveryToken = token
+            mountInfo.recoveryOwnerPid = control.ownerPid
+            mountInfo.recoveryOwnerAlive = control.isOwnerAlive
+            locked[#locked + 1] = mountInfo
+        end
+        local function checkpoint()
+            if token.cancelled == true then error("VFS recovery cancelled", 0) end
+            if control.ownerPid ~= nil and type(control.isOwnerAlive) == "function" then
+                local aliveOk, alive = pcall(control.isOwnerAlive, control.ownerPid)
+                if not aliveOk or alive ~= true then error("VFS recovery owner is no longer active", 0) end
+            end
+            control.yieldStep()
+            if token.cancelled == true then error("VFS recovery cancelled", 0) end
+        end
+        local recoveryOk, recoveryErr = pcall(function()
+            for _, mountInfo in ipairs(candidates) do
+                checkpoint()
                 local scopeRel = nil
                 if scopePath then
                     local mountPath = mountInfo.path
@@ -1258,15 +1504,11 @@ return {
                     elseif scopePath:sub(1, #mountPath + 1) == mountPath .. "/" then
                         scopeRel = scopePath:sub(#mountPath + 2)
                     end
-
-                    -- Do not scan a host mount's hidden backing directory when
-                    -- the requested scope is actually covered by a child mount.
                     if scopeRel ~= nil then
                         for _, otherMount in ipairs(mounts) do
                             local otherPath = otherMount.path
                             local isChildMount = otherPath ~= mountPath
-                                and (mountPath == "/"
-                                    or otherPath:sub(1, #mountPath + 1) == mountPath .. "/")
+                                and (mountPath == "/" or otherPath:sub(1, #mountPath + 1) == mountPath .. "/")
                             if isChildMount and (scopePath == otherPath
                                 or scopePath:sub(1, #otherPath + 1) == otherPath .. "/") then
                                 scopeRel = nil
@@ -1274,29 +1516,33 @@ return {
                             end
                         end
                     end
-
                     if scopeRel == nil then
                         aggregate.failed = aggregate.failed + 1
-                        if #aggregate.issues < 32 then
-                            aggregate.issues[#aggregate.issues + 1] = {
-                                kind = "invalid_recovery_scope", path = scopePath,
-                                detail = "Scope is outside the selected mount or belongs to a nested mount",
-                            }
-                        end
+                        aggregate.incomplete = true
+                        aggregate.issues[#aggregate.issues + 1] = {
+                            kind = "invalid_recovery_scope", path = scopePath,
+                            detail = "Scope is outside the selected mount or belongs to a nested mount",
+                        }
                         break
                     end
                 end
-
+                local driverControl = {
+                    token = token,
+                    batchSize = options.batchSize or 64,
+                    ownerPid = control.ownerPid,
+                    isOwnerAlive = control.isOwnerAlive,
+                    yieldStep = checkpoint,
+                    atomicSection = control.atomicSection,
+                }
                 local ok, result = pcall(mountInfo.driver.recover,
-                    options.maxEntries, options.maxDepth, scopeRel)
+                    options.maxEntries, options.maxDepth, scopeRel, driverControl)
                 if not ok or type(result) ~= "table" then
                     aggregate.failed = aggregate.failed + 1
-                    if #aggregate.issues < 32 then
-                        aggregate.issues[#aggregate.issues + 1] = {
-                            kind = "mount_recovery_failed", path = mountInfo.path,
-                            detail = tostring(result),
-                        }
-                    end
+                    aggregate.incomplete = true
+                    aggregate.issues[#aggregate.issues + 1] = {
+                        kind = "mount_recovery_failed", path = mountInfo.path,
+                        detail = tostring(result),
+                    }
                 else
                     result.path = mountInfo.path
                     if scopePath then result.scope = scopePath end
@@ -1312,6 +1558,16 @@ return {
                     end
                 end
             end
+        end)
+        if not recoveryOk then
+            aggregate.failed = aggregate.failed + 1
+            aggregate.incomplete = true
+            if #aggregate.issues < 32 then
+                aggregate.issues[#aggregate.issues + 1] = {
+                    kind = token.cancelled and "recovery_cancelled" or "recovery_interrupted",
+                    path = wanted or "/", detail = tostring(recoveryErr),
+                }
+            end
         end
         if wanted and #aggregate.mounts == 0 and aggregate.failed == 0 then
             aggregate.failed = 1
@@ -1320,20 +1576,22 @@ return {
                 detail = "No recover-capable host filesystem is mounted at this path",
             }
         end
+        releaseLocks()
         lastRecovery = copyRecoveryReport(aggregate)
         return copyRecoveryReport(aggregate)
     end,
-    recoveryStatus = function() return copyRecoveryReport(lastRecovery) end,
+    recoveryStatus = function()
+        for _, mountInfo in ipairs(mounts) do refreshRecoveryLock(mountInfo) end
+        return copyRecoveryReport(lastRecovery)
+    end,
     mounts = function()
         local out = {}
         for _, m in ipairs(mounts) do
-            local item = { path = m.path, fstype = m.fstype, statsAvailable = false }
+            local item = { id = m.id, path = m.path, fstype = m.fstype,
+                recovering = refreshRecoveryLock(m), statsAvailable = false }
             if type(m.driver.stats) == "function" then
                 local ok, statsOrErr = pcall(m.driver.stats)
                 if ok and type(statsOrErr) == "table" then
-                    -- Mount statistics are snapshots. Copy only scalar fields
-                    -- so custom drivers cannot leak mutable tables/functions
-                    -- through the public sys.fs.mounts() diagnostics API.
                     local stats = {}
                     for key, value in next, statsOrErr do
                         local valueType = type(value)

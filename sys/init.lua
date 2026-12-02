@@ -1,7 +1,11 @@
--- /sys/init.lua | PID 1 - Init & Service Supervisor v0.3.2.1
+-- /sys/init.lua | PID 1 - Init & Service Supervisor v0.3.3
+-- NYXOS-FILE id=pid1 kind=chunk abi=2 build=nyxos-0.5.23
 local sys = ...
 
-local CONFIG_PATH = "/etc/modules.lua"
+local CONFIG_PATH = "/etc/modules.json"
+local LEGACY_CONFIG_PATH = "/etc/modules.lua"
+local MAX_MANIFEST_SOURCE_BYTES = 65536
+local MANIFEST_READ_CHUNK_BYTES = 4096
 local services = {}
 local serviceOrder = {}
 local providers = {}
@@ -9,89 +13,115 @@ local pidToSvc = {}
 local recoveryMode = false
 local manifestError = nil
 
-local function loadServicePolicy()
-    local handle, openErr = sys.fs.open("/boot/service_policy.lua", "r")
-    if not handle then
-        error("Missing service policy component: /boot/service_policy.lua (" .. tostring(openErr) .. ")")
+local function readBoundedSource(handle, path, maxBytes)
+    if type(handle) ~= "table" or type(handle.read) ~= "function"
+        or type(maxBytes) ~= "number" or maxBytes < 0 or maxBytes % 1 ~= 0 then
+        local closeOK, closeResult = pcall(function() return handle.close() end)
+        local detail = "invalid file handle or source-size limit"
+        if not closeOK then detail = detail .. "; close failed: " .. tostring(closeResult) end
+        return nil, "Cannot read " .. path .. ": " .. detail
     end
-    local readOk, source = pcall(function() return handle.readAll() end)
-    local closeOk, closeErr = pcall(function() return handle.close() end)
-    if not readOk then error("Cannot read service policy component: " .. tostring(source)) end
-    if not closeOk or closeErr == false then
-        error("Cannot close service policy component: " .. tostring(closeErr))
+
+    local chunks, totalBytes = {}, 0
+    local readOK, readDetail = pcall(function()
+        while true do
+            local remaining = maxBytes - totalBytes
+            local requested = math.min(MANIFEST_READ_CHUNK_BYTES, remaining + 1)
+            local chunk, detail = handle.read(requested)
+            if chunk == nil then
+                if detail ~= nil then error(detail, 0) end
+                break
+            end
+            if type(chunk) ~= "string" then
+                error("read() returned " .. type(chunk) .. " instead of text", 0)
+            end
+            if chunk == "" then break end
+            if #chunk > requested then error("read() exceeded requested size", 0) end
+            if #chunk > remaining then
+                error("source exceeds configured limit of " .. tostring(maxBytes) .. " bytes", 0)
+            end
+            totalBytes = totalBytes + #chunk
+            chunks[#chunks + 1] = chunk
+        end
+    end)
+
+    local source
+    if readOK then
+        local concatOK, concatResult = pcall(table.concat, chunks)
+        if concatOK then
+            source = concatResult
+        else
+            readOK = false
+            readDetail = concatResult
+        end
     end
-    local policyEnv = {
-        type = type, error = error, pairs = pairs, ipairs = ipairs,
-        tostring = tostring, math = math,
-    }
-    local chunk, compileErr = load(source, "@/boot/service_policy.lua", "t", policyEnv)
-    if not chunk then error("Service policy syntax error: " .. tostring(compileErr)) end
-    local chunkOk, factory = pcall(chunk)
-    if not chunkOk or type(factory) ~= "function" then
-        error("Service policy factory failed: " .. tostring(factory))
+
+    local closeOK, closeResult, closeDetail = pcall(function() return handle.close() end)
+    local closeFailure
+    if not closeOK then
+        closeFailure = closeResult
+    elseif closeResult == false then
+        closeFailure = closeDetail or "close returned false"
     end
-    local policyOk, policy = pcall(factory)
-    if not policyOk or type(policy) ~= "table" then
-        error("Service policy initialization failed: " .. tostring(policy))
+
+    if not readOK then
+        local detail = "Cannot read " .. path .. ": " .. tostring(readDetail)
+        if closeFailure ~= nil then detail = detail .. "; close also failed: " .. tostring(closeFailure) end
+        return nil, detail
     end
-    return policy
+    if closeFailure ~= nil then
+        return nil, "Cannot close " .. path .. ": " .. tostring(closeFailure)
+    end
+    return source
 end
 
-local ServicePolicy = loadServicePolicy()
-
-local function loadManifestManager()
-    local handle, openErr = sys.fs.open("/boot/manifest_manager.lua", "r")
-    if not handle then
-        error("Missing manifest manager component: /boot/manifest_manager.lua (" .. tostring(openErr) .. ")")
-    end
-    local readOk, source = pcall(function() return handle.readAll() end)
-    local closeOk, closeResult = pcall(function() return handle.close() end)
-    if not readOk then error("Cannot read manifest manager: " .. tostring(source)) end
-    if not closeOk or closeResult == false then
-        error("Cannot close manifest manager: " .. tostring(closeResult))
-    end
-    local componentEnv = {
-        type = type, error = error, pairs = pairs, ipairs = ipairs,
-        next = next, getmetatable = getmetatable, tostring = tostring,
-        pcall = pcall, math = math,
-    }
-    local chunk, compileErr = load(source, "@/boot/manifest_manager.lua", "t", componentEnv)
-    if not chunk then error("Manifest manager syntax error: " .. tostring(compileErr)) end
-    local chunkOk, factory = pcall(chunk)
-    if not chunkOk or type(factory) ~= "function" then
-        error("Manifest manager factory failed: " .. tostring(factory))
-    end
-    local managerOk, manager = pcall(factory)
-    if not managerOk or type(manager) ~= "table" or type(manager.validate) ~= "function" then
-        error("Manifest manager initialization failed: " .. tostring(manager))
-    end
-    return manager
+local initServices = sys.init
+if type(initServices) ~= "table"
+    or type(initServices.servicePolicy) ~= "table"
+    or type(initServices.manifestManager) ~= "table"
+    or type(initServices.servicePolicy.restartSettings) ~= "function"
+    or type(initServices.servicePolicy.restartDelay) ~= "function"
+    or type(initServices.manifestManager.validate) ~= "function"
+    or type(initServices.manifestManager.validateOrFallback) ~= "function"
+    or type(initServices.manifestManager.parseJSON) ~= "function" then
+    error("PID 1 did not receive verified supervisor policy components from the kernel")
 end
 
-local ManifestManager = loadManifestManager()
+local ServicePolicy = initServices.servicePolicy
+local ManifestManager = initServices.manifestManager
+
 local dependencyGraph = {}
 local serviceGraphError = nil
 local DEFAULT_READINESS_TIMEOUT = 3
 local RESTART_WINDOW_SECONDS = 60
 
+local SERVICE_EXIT_RECONCILE_INTERVAL = 1
+
 local function loadManifest()
+    -- Refuse a silent upgrade from the old executable Lua configuration.
+    -- The old file is never evaluated or implicitly replaced by defaults: an
+    -- existing installation enters the normal recovery-manifest path and can
+    -- be migrated deliberately to the declarative JSON format.
+    local legacyCheckOK, legacyExists = pcall(sys.fs.exists, LEGACY_CONFIG_PATH)
+    if not legacyCheckOK then
+        return nil, "Cannot check for legacy service configuration: " .. tostring(legacyExists)
+    end
+    if legacyExists then
+        return nil, "Legacy executable service configuration found at " .. LEGACY_CONFIG_PATH
+            .. "; it is never executed. Migrate its settings to " .. CONFIG_PATH
+            .. " and remove the legacy file."
+    end
+
     local h, err = sys.fs.open(CONFIG_PATH, "r")
     if not h then return nil, "Cannot open " .. CONFIG_PATH .. ": " .. tostring(err) end
 
-    local readOk, src = pcall(function() return h.readAll() end)
-    local closeOk, closeResult = pcall(function() return h.close() end)
-    if not readOk then return nil, "Cannot read " .. CONFIG_PATH .. ": " .. tostring(src) end
-    if not closeOk or closeResult == false then
-        return nil, "Cannot close " .. CONFIG_PATH .. ": " .. tostring(closeResult)
+    local src, readErr = readBoundedSource(h, CONFIG_PATH, MAX_MANIFEST_SOURCE_BYTES)
+    if not src then return nil, readErr end
+
+    local raw, parseErr = ManifestManager.parseJSON(src)
+    if raw == nil then
+        return nil, "JSON parse error in " .. CONFIG_PATH .. ": " .. tostring(parseErr)
     end
-    if type(src) ~= "string" then return nil, "Manifest source is not text" end
-
-    -- The manifest receives an empty data-only environment; no sys/root APIs.
-    local fn, compileErr = load(src, "@" .. CONFIG_PATH, "t", {})
-    if not fn then return nil, "Syntax error in " .. CONFIG_PATH .. ": " .. tostring(compileErr) end
-    local ok, raw = pcall(fn)
-    if not ok then return nil, "Manifest evaluation failed: " .. tostring(raw) end
-
     return raw
 end
 
@@ -129,8 +159,6 @@ local RECOVERY_MANIFEST = {
         priority = "NORMAL",
         restart = "always",
         tty = 1,
-        -- Recovery shell can repair protected configuration, but receives no
-        -- root, mount, network, hardware, or power authority.
         caps = { fs_sys = true, signal = true, proc_inspect = true,
             log_read = true, monitor_read = true },
     },
@@ -144,8 +172,6 @@ local function dependencyEntryReady(name, providerService)
         return providerService.pid ~= nil and owner == providerService.pid
             and serviceIdentity == expectedIdentity
     end
-    -- External providers are intentionally supported when not declared by
-    -- this manifest; they cannot claim names reserved for manifest services.
     return true
 end
 
@@ -295,8 +321,6 @@ local function stopOneService(name, mode, reason)
             end
 
             if sys.proc.isAlive(pid) then
-                -- SIGTERM is cooperative. Give the service a bounded interval
-                -- to clean up, then use SIGKILL if it is still alive.
                 pcall(sys.proc.wait, pid, 0.5)
             end
 
@@ -320,8 +344,6 @@ local function stopOneService(name, mode, reason)
             end
         end
 
-        -- Drop the mapping only after the process is confirmed dead. Any
-        -- queued proc.exit event for this manually/dependency-stopped PID is stale.
         pidToSvc[pid] = nil
         svc.pid = nil
     end
@@ -346,7 +368,6 @@ end
 local function stopDependents(name, reason)
     local ordered, orderErr = dependentOrder(name)
     if not ordered then return false, orderErr end
-    -- Dependents are stopped in reverse topological order: leaf services first.
     for index = #ordered, 1, -1 do
         local dependentName = ordered[index]
         local dependent = services[dependentName]
@@ -365,8 +386,6 @@ end
 local function startDependents(name)
     local ordered, orderErr = dependentOrder(name)
     if not ordered then return false, orderErr end
-    -- Services are started in topological order. startService still performs
-    -- the authoritative registry-readiness check for every declared dependency.
     local failures = {}
     for _, dependentName in ipairs(ordered) do
         local dependent = services[dependentName]
@@ -472,7 +491,6 @@ local function handleRpc(msg)
         return
     end
 
-    -- Operatiile mutante necesita capabilitatea 'signal' sau 'root'
     if not sys.proc.hasCap(msg.from, "signal") then
         sys.ipc.reply(msg, false, "Permission denied: missing 'signal' capability")
         return
@@ -550,10 +568,6 @@ local function restartServiceNow(name)
     if not ok then
         svc.lastErr = result
         sys.log.err("INIT", "Scheduled restart of " .. name .. " failed: " .. tostring(result))
-        -- A transient process-creation failure is not a process exit, but it
-        -- must not permanently consume the scheduled restart. Retry it using
-        -- the next bounded backoff slot. Configuration/dependency failures
-        -- remain visible as failures and are not blindly retried here.
         if failureKind == "spawn" then
             scheduleRestart(svc, name, sys.time.uptime(), "Spawn failed: " .. tostring(result))
         end
@@ -583,16 +597,14 @@ end
 
 local function nextSupervisorWait()
     local now = sys.time.uptime()
-    local wait
+    local wait = SERVICE_EXIT_RECONCILE_INTERVAL
     for _, name in ipairs(serviceOrder) do
         local svc = services[name]
         if svc and svc.nextRestartAt then
             local remaining = math.max(0.01, svc.nextRestartAt - now)
-            wait = wait and math.min(wait, remaining) or remaining
+            wait = math.min(wait, remaining)
         end
     end
-    -- Keep PID 1 event-driven while no restart is pending. A timer is created
-    -- only for the nearest scheduled restart deadline.
     return wait
 end
 
@@ -642,11 +654,40 @@ local function handleProcessExit(info)
     end
 end
 
--- Inregistram doar descriptorul RPC (fara closure-uri ale lui PID 1)
-local supervisorRegistered, supervisorRegisterErr = sys.registry.register("supervisor", {
-    rpc = true,
-    methods = { "list", "start", "stop", "restart" },
-})
+local function reconcileServiceExits()
+    for _, name in ipairs(serviceOrder) do
+        local svc = services[name]
+        local pid = svc and svc.pid
+        if type(pid) == "number" and pidToSvc[pid] == name then
+            local aliveCallOk, alive = pcall(sys.proc.isAlive, pid)
+            if aliveCallOk and alive == false then
+                local waitCallOk, exitOK, exitCode, exitErr =
+                    pcall(sys.proc.wait, pid, 0)
+                local info = {
+                    pid = pid,
+                    ok = waitCallOk and exitOK == true,
+                    code = (waitCallOk and type(exitCode) == "number"
+                        and exitCode % 1 == 0) and exitCode or 1,
+                    err = waitCallOk and exitErr or tostring(exitOK),
+                }
+                if not waitCallOk or exitOK == nil then
+                    info.err = "Exit record unavailable during supervisor reconciliation: "
+                        .. tostring(info.err or "unknown exit-history error")
+                end
+                sys.log.warn("INIT", string.format(
+                    "Reconciled missed proc.exit notification for %s (PID %d)",
+                    name, pid))
+                handleProcessExit(info)
+            elseif not aliveCallOk then
+                sys.log.warn("INIT", "Cannot inspect service PID " .. tostring(pid)
+                    .. " during exit reconciliation: " .. tostring(alive))
+            end
+        end
+    end
+end
+
+local supervisorRegistered, supervisorRegisterErr = sys.registry.registerRPC(
+    "supervisor", { "list", "start", "stop", "restart" })
 if not supervisorRegistered then
     error("Cannot register supervisor service: " .. tostring(supervisorRegisterErr))
 end
@@ -741,8 +782,6 @@ if not configured then
     error("Cannot configure recovery services: " .. tostring(configureErr))
 end
 
--- Reserve every manifest service/provider name before any manifest process is
--- started. Only PID 1 (root) can create reservations.
 local reservedNames = {}
 for providerName in pairs(providers) do reservedNames[#reservedNames + 1] = providerName end
 table.sort(reservedNames)
@@ -757,7 +796,6 @@ if recoveryMode then
     sys.log.warn("INIT", "Recovery mode active; manifest error: " .. tostring(manifestError))
 end
 
--- Trecerea 2: pornim serviciile activate (dependentele sunt rezolvate automat)
 for _, name in ipairs(serviceOrder) do
     local svc = services[name]
     if svc and svc.cfg.enabled ~= false and svc.status == "stopped" then
@@ -774,5 +812,6 @@ while true do
             handleProcessExit(msg.payload)
         end
     end
+    reconcileServiceExits()
     processDueRestarts()
 end

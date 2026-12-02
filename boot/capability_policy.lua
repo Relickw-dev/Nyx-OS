@@ -1,6 +1,5 @@
 -- NyxOS capability lookup policy.
--- The legacy "mount" capability is retained as an alias for fs_unmount only.
--- Installing a custom VFS driver remains root-only and is not delegated here.
+-- NYXOS-FILE id=capability_policy kind=factory abi=2 build=nyxos-0.5.23
 return function()
     local legacyAliases = {
         fs_unmount = { "mount" },

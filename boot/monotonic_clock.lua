@@ -1,7 +1,8 @@
 -- NyxOS monotonic clock adapter.
--- CC:Tweaked os.clock() reports computer uptime and is suitable for measuring
--- durations. Wall-clock UTC remains reserved for human-readable timestamps.
+-- NYXOS-FILE id=monotonic_clock kind=factory abi=2 build=nyxos-0.5.23
 return function(osApi)
+    local CLOCK_RESOLUTION_MS = 50
+
     if type(osApi) ~= "table" or type(osApi.clock) ~= "function" then
         error("monotonic clock requires os.clock()", 2)
     end
@@ -27,8 +28,6 @@ return function(osApi)
             return lastRaw
         end
         if value < lastRaw then
-            -- Never allow elapsed-time consumers to move backwards. The
-            -- regression counter keeps a broken host clock diagnosable.
             backwardJumps = backwardJumps + 1
             return lastRaw
         end
@@ -52,6 +51,8 @@ return function(osApi)
     function Clock.diagnostics()
         return {
             source = "os.clock",
+            resolutionMs = CLOCK_RESOLUTION_MS,
+            precision = "computer-tick",
             backwardJumps = backwardJumps,
             invalidSamples = invalidSamples,
         }

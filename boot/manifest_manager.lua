@@ -1,5 +1,5 @@
--- /boot/manifest_manager.lua | Strict, data-only service manifest validation.
--- Parsing/loading remains in PID 1; this component validates and snapshots data.
+-- /boot/manifest_manager.lua | Strict JSON parser and service manifest validation.
+-- NYXOS-FILE id=manifest_manager kind=factory abi=2 build=nyxos-0.5.23
 return function(options)
     options = options or {}
     if type(options) ~= "table" then error("manifest manager options must be a table", 2) end
@@ -8,6 +8,7 @@ return function(options)
     local maxDepth = options.maxDepth or 8
     local maxEntries = options.maxEntries or 4096
     local maxStringBytes = options.maxStringBytes or 65536
+    local maxSourceBytes = options.maxSourceBytes or 65536
 
     local function finite(value)
         return type(value) == "number" and value == value
@@ -102,13 +103,13 @@ return function(options)
         mount = true, fs_unmount = true, net = true, power = true, fs_sys = true,
         proc_inspect = true, log_read = true, monitor_read = true,
     }
-    -- These names belong to PID 1 / the kernel and may never be claimed by
-    -- a userspace manifest service or provider alias.
     local reservedServiceNames = {
+        init = true,
         supervisor = true,
         __nyx_kernel__ = true,
     }
     local reservedProviderNames = {
+        init = true,
         supervisor = true,
         __nyx_kernel__ = true,
     }
@@ -121,6 +122,21 @@ return function(options)
         child_processes = true, pipes = true,
         pipe_buffer_bytes = true, locks = true, registry_entries = true,
     }
+
+    local maxQuotaLimits = nil
+    if options.quotaLimits ~= nil then
+        if type(options.quotaLimits) ~= "table" or getmetatable(options.quotaLimits) ~= nil then
+            error("quotaLimits must be a plain table", 2)
+        end
+        maxQuotaLimits = {}
+        for kind in pairs(quotaFields) do
+            local maximum = options.quotaLimits[kind]
+            if not finite(maximum) or maximum < 0 or maximum % 1 ~= 0 then
+                error("quotaLimits is missing a valid global maximum for " .. kind, 2)
+            end
+            maxQuotaLimits[kind] = maximum
+        end
+    end
 
     local function validatePath(path)
         if type(path) ~= "string" or #path < 2 or #path > 1024
@@ -158,6 +174,332 @@ return function(options)
     end
 
     local Manager = {}
+
+    local function encodeCodepoint(codepoint)
+        if codepoint <= 0x7F then
+            return string.char(codepoint)
+        elseif codepoint <= 0x7FF then
+            return string.char(
+                0xC0 + math.floor(codepoint / 0x40),
+                0x80 + (codepoint % 0x40))
+        elseif codepoint <= 0xFFFF then
+            return string.char(
+                0xE0 + math.floor(codepoint / 0x1000),
+                0x80 + (math.floor(codepoint / 0x40) % 0x40),
+                0x80 + (codepoint % 0x40))
+        end
+        return string.char(
+            0xF0 + math.floor(codepoint / 0x40000),
+            0x80 + (math.floor(codepoint / 0x1000) % 0x40),
+            0x80 + (math.floor(codepoint / 0x40) % 0x40),
+            0x80 + (codepoint % 0x40))
+    end
+
+    local function isContinuation(byte)
+        return byte ~= nil and byte >= 0x80 and byte <= 0xBF
+    end
+
+    function Manager.parseJSON(source)
+        if type(source) ~= "string" then
+            return nil, "service manifest source must be a string"
+        end
+        if #source == 0 then return nil, "service manifest is empty" end
+        if #source > maxSourceBytes then
+            return nil, "service manifest exceeds the " .. tostring(maxSourceBytes) .. " byte limit"
+        end
+
+        local position = 1
+        local sourceLength = #source
+        local entries = 0
+        local stringBytes = 0
+
+        local function fail(message)
+            error(tostring(message) .. " at byte " .. tostring(position), 0)
+        end
+
+        local function skipWhitespace()
+            while position <= sourceLength do
+                local byte = source:byte(position)
+                if byte == 0x20 or byte == 0x09 or byte == 0x0A or byte == 0x0D then
+                    position = position + 1
+                else
+                    break
+                end
+            end
+        end
+
+        local function readHexQuad()
+            local value = 0
+            for _ = 1, 4 do
+                local byte = source:byte(position)
+                local digit
+                if byte and byte >= 0x30 and byte <= 0x39 then
+                    digit = byte - 0x30
+                elseif byte and byte >= 0x41 and byte <= 0x46 then
+                    digit = byte - 0x41 + 10
+                elseif byte and byte >= 0x61 and byte <= 0x66 then
+                    digit = byte - 0x61 + 10
+                else
+                    fail("invalid Unicode escape")
+                end
+                value = value * 16 + digit
+                position = position + 1
+            end
+            return value
+        end
+
+        local function parseString()
+            if source:byte(position) ~= 0x22 then fail("expected JSON string") end
+            position = position + 1
+            local chunks = {}
+            local decodedBytes = 0
+
+            local function append(piece)
+                decodedBytes = decodedBytes + #piece
+                if stringBytes + decodedBytes > maxStringBytes then
+                    fail("service manifest string budget exceeded")
+                end
+                chunks[#chunks + 1] = piece
+            end
+
+            while position <= sourceLength do
+                local byte = source:byte(position)
+                if byte == 0x22 then
+                    position = position + 1
+                    local value = table.concat(chunks)
+                    stringBytes = stringBytes + #value
+                    return value
+                elseif byte == 0x5C then
+                    position = position + 1
+                    local escaped = source:byte(position)
+                    if escaped == 0x22 then
+                        append('"')
+                        position = position + 1
+                    elseif escaped == 0x5C then
+                        append("\\")
+                        position = position + 1
+                    elseif escaped == 0x2F then
+                        append("/")
+                        position = position + 1
+                    elseif escaped == 0x62 then
+                        append("\b")
+                        position = position + 1
+                    elseif escaped == 0x66 then
+                        append("\f")
+                        position = position + 1
+                    elseif escaped == 0x6E then
+                        append("\n")
+                        position = position + 1
+                    elseif escaped == 0x72 then
+                        append("\r")
+                        position = position + 1
+                    elseif escaped == 0x74 then
+                        append("\t")
+                        position = position + 1
+                    elseif escaped == 0x75 then
+                        position = position + 1
+                        local codepoint = readHexQuad()
+                        if codepoint >= 0xD800 and codepoint <= 0xDBFF then
+                            if source:sub(position, position + 1) ~= "\\u" then
+                                fail("high surrogate must be followed by a low surrogate")
+                            end
+                            position = position + 2
+                            local low = readHexQuad()
+                            if low < 0xDC00 or low > 0xDFFF then
+                                fail("invalid low surrogate")
+                            end
+                            codepoint = 0x10000 + (codepoint - 0xD800) * 0x400 + (low - 0xDC00)
+                        elseif codepoint >= 0xDC00 and codepoint <= 0xDFFF then
+                            fail("unexpected low surrogate")
+                        end
+                        append(encodeCodepoint(codepoint))
+                    else
+                        fail("invalid JSON string escape")
+                    end
+                elseif byte < 0x20 then
+                    fail("unescaped control byte in JSON string")
+                elseif byte < 0x80 then
+                    append(string.char(byte))
+                    position = position + 1
+                else
+                    local length
+                    local second = source:byte(position + 1)
+                    local third = source:byte(position + 2)
+                    local fourth = source:byte(position + 3)
+                    if byte >= 0xC2 and byte <= 0xDF and isContinuation(second) then
+                        length = 2
+                    elseif byte == 0xE0 and second and second >= 0xA0 and second <= 0xBF
+                        and isContinuation(third) then
+                        length = 3
+                    elseif byte >= 0xE1 and byte <= 0xEC and isContinuation(second)
+                        and isContinuation(third) then
+                        length = 3
+                    elseif byte == 0xED and second and second >= 0x80 and second <= 0x9F
+                        and isContinuation(third) then
+                        length = 3
+                    elseif byte >= 0xEE and byte <= 0xEF and isContinuation(second)
+                        and isContinuation(third) then
+                        length = 3
+                    elseif byte == 0xF0 and second and second >= 0x90 and second <= 0xBF
+                        and isContinuation(third) and isContinuation(fourth) then
+                        length = 4
+                    elseif byte >= 0xF1 and byte <= 0xF3 and isContinuation(second)
+                        and isContinuation(third) and isContinuation(fourth) then
+                        length = 4
+                    elseif byte == 0xF4 and second and second >= 0x80 and second <= 0x8F
+                        and isContinuation(third) and isContinuation(fourth) then
+                        length = 4
+                    else
+                        fail("invalid UTF-8 sequence in JSON string")
+                    end
+                    append(source:sub(position, position + length - 1))
+                    position = position + length
+                end
+            end
+            fail("unterminated JSON string")
+        end
+
+        local function parseNumber()
+            local first = position
+            if source:byte(position) == 0x2D then position = position + 1 end
+
+            local byte = source:byte(position)
+            if byte == 0x30 then
+                position = position + 1
+                local nextByte = source:byte(position)
+                if nextByte and nextByte >= 0x30 and nextByte <= 0x39 then
+                    fail("leading zero in JSON number")
+                end
+            elseif byte and byte >= 0x31 and byte <= 0x39 then
+                repeat
+                    position = position + 1
+                    byte = source:byte(position)
+                until not byte or byte < 0x30 or byte > 0x39
+            else
+                fail("invalid JSON number")
+            end
+
+            if source:byte(position) == 0x2E then
+                position = position + 1
+                byte = source:byte(position)
+                if not byte or byte < 0x30 or byte > 0x39 then
+                    fail("fraction requires at least one digit")
+                end
+                repeat
+                    position = position + 1
+                    byte = source:byte(position)
+                until not byte or byte < 0x30 or byte > 0x39
+            end
+
+            byte = source:byte(position)
+            if byte == 0x45 or byte == 0x65 then
+                position = position + 1
+                byte = source:byte(position)
+                if byte == 0x2B or byte == 0x2D then
+                    position = position + 1
+                    byte = source:byte(position)
+                end
+                if not byte or byte < 0x30 or byte > 0x39 then
+                    fail("exponent requires at least one digit")
+                end
+                repeat
+                    position = position + 1
+                    byte = source:byte(position)
+                until not byte or byte < 0x30 or byte > 0x39
+            end
+
+            local value = tonumber(source:sub(first, position - 1))
+            if not finite(value) then fail("JSON number is not finite") end
+            return value
+        end
+
+        local parseValue
+        parseValue = function(depth)
+            skipWhitespace()
+            local byte = source:byte(position)
+            if byte == 0x22 then
+                return parseString()
+            elseif byte == 0x7B then
+                if depth >= maxDepth then fail("service manifest maximum nesting depth exceeded") end
+                position = position + 1
+                skipWhitespace()
+                local object, seen = {}, {}
+                if source:byte(position) == 0x7D then
+                    position = position + 1
+                    return object
+                end
+                while true do
+                    skipWhitespace()
+                    if source:byte(position) ~= 0x22 then fail("object key must be a JSON string") end
+                    local key = parseString()
+                    if seen[key] then fail("duplicate JSON object key '" .. key .. "'") end
+                    seen[key] = true
+                    skipWhitespace()
+                    if source:byte(position) ~= 0x3A then fail("expected ':' after object key") end
+                    position = position + 1
+                    entries = entries + 1
+                    if entries > maxEntries then fail("service manifest entry budget exceeded") end
+                    object[key] = parseValue(depth + 1)
+                    skipWhitespace()
+                    local separator = source:byte(position)
+                    if separator == 0x7D then
+                        position = position + 1
+                        return object
+                    elseif separator == 0x2C then
+                        position = position + 1
+                    else
+                        fail("expected ',' or '}' in JSON object")
+                    end
+                end
+            elseif byte == 0x5B then
+                if depth >= maxDepth then fail("service manifest maximum nesting depth exceeded") end
+                position = position + 1
+                skipWhitespace()
+                local array = {}
+                if source:byte(position) == 0x5D then
+                    position = position + 1
+                    return array
+                end
+                while true do
+                    entries = entries + 1
+                    if entries > maxEntries then fail("service manifest entry budget exceeded") end
+                    array[#array + 1] = parseValue(depth + 1)
+                    skipWhitespace()
+                    local separator = source:byte(position)
+                    if separator == 0x5D then
+                        position = position + 1
+                        return array
+                    elseif separator == 0x2C then
+                        position = position + 1
+                    else
+                        fail("expected ',' or ']' in JSON array")
+                    end
+                end
+            elseif byte == 0x74 then
+                if source:sub(position, position + 3) ~= "true" then fail("invalid JSON literal") end
+                position = position + 4
+                return true
+            elseif byte == 0x66 then
+                if source:sub(position, position + 4) ~= "false" then fail("invalid JSON literal") end
+                position = position + 5
+                return false
+            elseif byte == 0x6E then
+                if source:sub(position, position + 3) ~= "null" then fail("invalid JSON literal") end
+                fail("null is not supported in service configuration")
+            elseif byte == 0x2D or (byte and byte >= 0x30 and byte <= 0x39) then
+                return parseNumber()
+            end
+            fail("unexpected token in JSON document")
+        end
+
+        local ok, parsed = pcall(parseValue, 0)
+        if not ok then return nil, tostring(parsed) end
+        skipWhitespace()
+        if position <= sourceLength then
+            return nil, "trailing data after JSON value at byte " .. tostring(position)
+        end
+        return parsed
+    end
 
     function Manager.validate(manifest)
         local array, arrayErr = denseArray(manifest, "manifest", maxServices)
@@ -232,6 +574,11 @@ return function(options)
                     if not finite(value) or value < 0 or value % 1 ~= 0 then
                         return nil, "service " .. config.name .. " quota " .. kind .. " must be a non-negative integer"
                     end
+                    local maximum = maxQuotaLimits and maxQuotaLimits[kind] or nil
+                    if maximum ~= nil and value > maximum then
+                        return nil, "service " .. config.name .. " quota " .. kind
+                            .. " exceeds global maximum " .. tostring(maximum)
+                    end
                 end
             end
             if config.args ~= nil then
@@ -242,8 +589,77 @@ return function(options)
         return snapshot
     end
 
-    -- Validate an untrusted manifest or select a separately validated recovery
-    -- manifest. The caller retains the original error for diagnostics.
+    function Manager.selfTest()
+        local validSource = [[
+            [{"name":"sample","entry":"/bin/sample.lua","enabled":false,
+              "args":["alpha","beta"],"caps":{"display":true}}]
+        ]]
+        local parsed, parseErr = Manager.parseJSON(validSource)
+        if type(parsed) ~= "table" or type(parsed[1]) ~= "table"
+            or parsed[1].name ~= "sample" or parsed[1].enabled ~= false
+            or type(parsed[1].args) ~= "table" or parsed[1].args[2] ~= "beta" then
+            return false, "valid JSON sample rejected: " .. tostring(parseErr)
+        end
+        local validated, validateErr = Manager.validate(parsed)
+        if type(validated) ~= "table" then
+            return false, "valid service manifest rejected: " .. tostring(validateErr)
+        end
+        local reservedService, reservedServiceErr = Manager.validate({
+            { name = "init", entry = "/bin/not-pid1.lua" },
+        })
+        if reservedService ~= nil or not tostring(reservedServiceErr):find("reserved", 1, true) then
+            return false, "reserved PID 1 service name was accepted"
+        end
+
+        local invalidSources = {
+            '[{"name":"a","name":"b","entry":"/bin/a.lua"}]',
+            '[{"name":"a","entry":"/bin/a.lua",}]',
+            '[{"name":"a","entry":null}]',
+            '[{"name":"a","entry":"/bin/a.lua","tty":1e999}]',
+            '[{"name":"a","entry":"/bin/a.lua","tty":' .. string.rep("9", 400) .. '}]',
+            '[{"name":"\\uD800","entry":"/bin/a.lua"}]',
+            '[{"name":"a","entry":"/bin/a.lua"}] trailing',
+        }
+        for index = 1, #invalidSources do
+            local value = Manager.parseJSON(invalidSources[index])
+            if value ~= nil then
+                return false, "invalid JSON sample " .. tostring(index) .. " was accepted"
+            end
+        end
+
+        local overLimit = string.rep(" ", maxSourceBytes + 1)
+        local overLimitValue = Manager.parseJSON(overLimit)
+        if overLimitValue ~= nil then
+            return false, "oversized source was accepted"
+        end
+
+        -- Runtime depth is the number of nested containers, including the
+        -- root array as depth 0. This boundary must stay aligned with build-time
+        -- validation to prevent deploy-time/runtime disagreement.
+        local withinDepthArgs = "0"
+        for _ = 1, 6 do withinDepthArgs = "[" .. withinDepthArgs .. "]" end
+        local withinDepthSource = '[{"name":"depth","entry":"/bin/depth.lua","args":'
+            .. withinDepthArgs .. "}]"
+        local withinDepth = Manager.parseJSON(withinDepthSource)
+        if type(withinDepth) ~= "table" then
+            return false, "maximum supported JSON container depth was rejected"
+        end
+        local withinDepthValidated, withinDepthErr = Manager.validate(withinDepth)
+        if type(withinDepthValidated) ~= "table" then
+            return false, "maximum supported manifest depth failed validation: " .. tostring(withinDepthErr)
+        end
+
+        local beyondDepthArgs = "[" .. withinDepthArgs .. "]"
+        local beyondDepthSource = '[{"name":"depth","entry":"/bin/depth.lua","args":'
+            .. beyondDepthArgs .. "}]"
+        local beyondDepth = Manager.parseJSON(beyondDepthSource)
+        if beyondDepth ~= nil then
+            return false, "JSON container depth beyond the configured limit was accepted"
+        end
+
+        return true
+    end
+
     function Manager.validateOrFallback(manifest, recoveryManifest, validationReason)
         local validated, validationErr
         if validationReason ~= nil then

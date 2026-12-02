@@ -1,6 +1,17 @@
-local sys = ...
+local sys, diagnosticGate = ...
 local me = sys.proc.self()
 local ttyId = me.tty or 1
+
+-- nyx-debug passes this gate only for foreground diagnostics. The child must
+-- remain alive but not touch TTY state until the parent has transferred the
+-- foreground lease; otherwise watchdog preemption can run the child between
+-- spawn() and attachChild(), causing a spurious permission failure.
+if diagnosticGate == "--nyx-debug-foreground-gate" then
+    local ready, gateErr = sys.ipc.recv(nil, "nyx-debug.foreground-ready")
+    assert(type(ready) == "table" and ready.from == me.ppid
+        and type(ready.payload) == "table" and ready.payload.pid == me.pid,
+        "foreground diagnostic gate failed: " .. tostring(gateErr or ready))
+end
 
 local passed = true
 local childPid
@@ -62,10 +73,126 @@ local runOK, runError = xpcall(function()
     assert(ttyId >= 1 and ttyId <= 4,
         "!")
 
+    local ttyPolicy = assert(sys.lib.require("tty_policy"))
+    local function fakeDirectChild(targetPid, targetTty)
+        if targetTty ~= ttyId then return false, "wrong child TTY" end
+        if targetPid ~= 201 and targetPid ~= 202 then
+            return false, "not a direct child"
+        end
+        return true
+    end
+    local normalizedGroup = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 202,
+        groupPids = { 201, 202 }, currentTty = ttyId,
+        isDirectChild = fakeDirectChild, maxGroupSize = 64,
+    })
+    check(69,
+        type(normalizedGroup) == "table"
+        and #normalizedGroup == 2
+        and normalizedGroup[1] == 201 and normalizedGroup[2] == 202)
+
+    local duplicateGroup, duplicateErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 201,
+        groupPids = { 201, 201 }, currentTty = ttyId,
+        isDirectChild = fakeDirectChild,
+    })
+    check(70,
+        duplicateGroup == nil
+        and tostring(duplicateErr):find("Duplicate PID", 1, true) ~= nil,
+        duplicateErr)
+
+    local sparseGroup, sparseErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 202,
+        groupPids = { [1] = 201, [3] = 202 }, currentTty = ttyId,
+        isDirectChild = fakeDirectChild,
+    })
+    check(71,
+        sparseGroup == nil
+        and tostring(sparseErr):find("contiguous", 1, true) ~= nil,
+        sparseErr)
+
+    local foreignGroup, foreignErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 999,
+        groupPids = { 999 }, currentTty = ttyId,
+        isDirectChild = fakeDirectChild,
+    })
+    check(72,
+        foreignGroup == nil
+        and tostring(foreignErr):find("not a direct child", 1, true) ~= nil,
+        foreignErr)
+
+    local missingLeader, missingLeaderErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 201,
+        groupPids = { 202 }, currentTty = ttyId,
+        isDirectChild = fakeDirectChild,
+    })
+    check(73,
+        missingLeader == nil
+        and tostring(missingLeaderErr):find("member", 1, true) ~= nil,
+        missingLeaderErr)
+
+    local crossTtyCaller, crossTtyErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 100,
+        groupPids = { 100 }, currentTty = (ttyId == 1) and 2 or 1,
+        isDirectChild = fakeDirectChild,
+    })
+    check(74,
+        crossTtyCaller == nil
+        and tostring(crossTtyErr):find("another TTY", 1, true) ~= nil,
+        crossTtyErr)
+
+    local invalidCurrentTty = {}
+    for key, value in pairs({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 202,
+        groupPids = { 202 }, currentTty = 99,
+        isDirectChild = fakeDirectChild, maxGroupSize = 64,
+    }) do invalidCurrentTty[key] = value end
+    local invalidCurrentGroup, invalidCurrentErr =
+        ttyPolicy.normalizeForegroundGroup(invalidCurrentTty)
+    check(76,
+        invalidCurrentGroup == nil
+        and tostring(invalidCurrentErr):find("current TTY", 1, true) ~= nil,
+        invalidCurrentErr)
+
+    local throwingChildCheck = {}
+    for key, value in pairs({
+        ttyId = ttyId, callerPid = 100, foregroundPid = 202,
+        groupPids = { 202 }, currentTty = ttyId,
+        maxGroupSize = 64,
+    }) do throwingChildCheck[key] = value end
+    throwingChildCheck.isDirectChild = function() error("child lookup fault") end
+    local throwingGroup, throwingErr =
+        ttyPolicy.normalizeForegroundGroup(throwingChildCheck)
+    check(77,
+        throwingGroup == nil
+        and tostring(throwingErr):find("Cannot verify foreground child", 1, true) ~= nil,
+        throwingErr)
+
+    local oversizedGroup = {}
+    for index = 1, 65 do oversizedGroup[index] = 200 + index end
+    local oversizedResult, oversizedErr = ttyPolicy.normalizeForegroundGroup({
+        ttyId = ttyId, callerPid = 100, foregroundPid = oversizedGroup[65],
+        groupPids = oversizedGroup, currentTty = ttyId,
+        isDirectChild = function() return true end,
+        maxGroupSize = 64,
+    })
+    check(78,
+        oversizedResult == nil
+        and tostring(oversizedErr):find("exceeds maximum size of 64", 1, true) ~= nil,
+        oversizedErr)
+
     local tty = sys.registry.get("tty")
 
     assert(type(tty) == "table",
         "!")
+
+    local nanAttachCallOK, nanAttachResult = pcall(tty.attach, 0 / 0, me.pid)
+    local infiniteAttachCallOK, infiniteAttachResult =
+        pcall(tty.attachChild, math.huge, me.pid)
+    check(83,
+        nanAttachCallOK and nanAttachResult == false
+        and infiniteAttachCallOK and infiniteAttachResult == false,
+        "non-finite TTY ids must be rejected without table-index errors")
 
     local w, h = tty.getSize()
     local color = tty.isColor()

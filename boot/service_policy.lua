@@ -1,5 +1,5 @@
--- /boot/service_policy.lua | NyxOS Service Supervisor Policy v0.3.2
--- Pure policy helpers: no kernel, filesystem, IPC, or process access.
+-- /boot/service_policy.lua | NyxOS Service Supervisor Policy v0.3.3
+-- NYXOS-FILE id=service_policy kind=factory abi=2 build=nyxos-0.5.23
 return function(options)
     if options ~= nil and type(options) ~= "table" then
         error("service policy options must be a table", 2)
@@ -176,8 +176,6 @@ return function(options)
                 if provider == nil and services[dependency] ~= nil then
                     provider = dependency
                 end
-                -- Dependencies provided externally by a non-manifest registry
-                -- provider are intentionally not represented in this graph.
                 if provider and graph[provider] then
                     if not seen[provider] then
                         graph[provider][#graph[provider] + 1] = name
@@ -195,8 +193,6 @@ return function(options)
         end
         if graph[root] == nil then return {}, nil end
 
-        -- Discover the downstream subgraph. The root is already running, so
-        -- its outgoing edges do not contribute to the remaining indegrees.
         local reachable, discovered = {}, { [root] = true }
         local queue, head = { root }, 1
         while head <= #queue do
@@ -217,8 +213,6 @@ return function(options)
             end
         end
 
-        -- Kahn ordering is required instead of a plain DFS: a dependent may
-        -- require multiple providers in the same downstream tree (a diamond).
         local indegree = {}
         for _, name in ipairs(reachable) do indegree[name] = 0 end
         for _, provider in ipairs(reachable) do

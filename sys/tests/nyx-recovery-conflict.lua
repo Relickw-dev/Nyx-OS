@@ -55,8 +55,6 @@ end
 
 if recoveryMount == "/" then
     log("!root")
-else
-    
 end
 
 local suffix = tostring(me.pid) .. "-"
@@ -69,96 +67,171 @@ local dst = dir .. "/target.txt"
 local backup = dst .. ".nyx-backup-1"
 local marker = backup .. ".nyx-txn"
 
-assert(not sys.fs.exists(dir), "!")
+local failed = false
+local createdDir = false
 
-assert(sys.fs.makeDir(dir), "!")
+local function cleanupOwnedFixture()
+    if not createdDir then
+        return true
+    end
 
-writeFile(dst, "LIVE_NEW_DESTINATION")
+    if not sys.fs.exists(dir) then
+        createdDir = false
+        return true
+    end
+    if not sys.fs.isDir(dir) then
+        return false, "test fixture path is no longer a directory"
+    end
 
-writeFile(backup, "ORIGINAL_BACKUP")
+    -- Only remove entries created by this test. Never recursively delete an
+    -- unexpected entry if another process has touched the private fixture.
+    local allowed = {
+        ["target.txt"] = true,
+        ["target.txt.nyx-backup-1"] = true,
+        ["target.txt.nyx-backup-1.nyx-txn"] = true,
+    }
+    local names, listErr = sys.fs.list(dir)
+    if type(names) ~= "table" then
+        return false, "cannot enumerate test fixture: " .. tostring(listErr)
+    end
 
-writeFile(marker, "NYXOS-REPLACE-1\n")
+    for _, name in ipairs(names) do
+        if not allowed[name] then
+            return false, "unexpected entry left untouched: " .. tostring(name)
+        end
+        local path = dir .. "/" .. name
+        if sys.fs.isDir(path) then
+            return false, "unexpected directory left untouched: " .. tostring(name)
+        end
+        local deleteOK, deleteErr = sys.fs.delete(path)
+        if not deleteOK or sys.fs.exists(path) then
+            return false, "cannot remove test-owned file " .. path
+                .. ": " .. tostring(deleteErr)
+        end
+    end
 
-assert(readFile(dst) == "LIVE_NEW_DESTINATION")
-assert(readFile(backup) == "ORIGINAL_BACKUP")
-assert(sys.fs.exists(marker))
+    local remaining, remainingErr = sys.fs.list(dir)
+    if type(remaining) ~= "table" or #remaining ~= 0 then
+        return false, "test fixture is not empty after cleanup: "
+            .. tostring(remainingErr or (#(remaining or {}) .. " entries remain"))
+    end
 
-local callOK, report = pcall(sys.fs.recover, recoveryMount, { scope = dir, maxEntries = 64, maxDepth = 4 })
+    local deleteOK, deleteErr = sys.fs.delete(dir)
+    if not deleteOK or sys.fs.exists(dir) then
+        return false, "cannot remove test fixture directory: " .. tostring(deleteErr)
+    end
 
-assert(callOK, "!")
-assert(type(report) == "table", "!")
+    createdDir = false
+    return true
+end
 
-local mountReport = findMountReport(report, recoveryMount)
+local executionOK, executionErr = xpcall(function()
+    assert(not sys.fs.exists(dir), "test directory already exists: " .. dir)
 
-assert(mountReport, "!")
+    local makeOK, makeErr = sys.fs.makeDir(dir)
+    assert(makeOK, "cannot create test directory: " .. tostring(makeErr))
+    createdDir = true
 
-log("s=" .. tostring(mountReport.scanned))
-log("p=" .. tostring(mountReport.preserved))
-log("r=" .. tostring(mountReport.restored))
-log("f=" .. tostring(mountReport.failed))
-log("i=" .. tostring(mountReport.incomplete))
+    writeFile(dst, "LIVE_NEW_DESTINATION")
+    writeFile(backup, "ORIGINAL_BACKUP")
+    writeFile(marker, "NYXOS-REPLACE-1\n")
 
-local destinationOK =
-    sys.fs.exists(dst)
-    and readFile(dst) == "LIVE_NEW_DESTINATION"
+    assert(readFile(dst) == "LIVE_NEW_DESTINATION")
+    assert(readFile(backup) == "ORIGINAL_BACKUP")
+    assert(sys.fs.exists(marker))
 
-local backupOK =
-    sys.fs.exists(backup)
-    and readFile(backup) == "ORIGINAL_BACKUP"
+    local callOK, report = pcall(sys.fs.recover, recoveryMount, {
+        scope = dir, maxEntries = 64, maxDepth = 4,
+    })
 
-local markerOK = not sys.fs.exists(marker)
+    assert(callOK, "recovery call failed: " .. tostring(report))
+    assert(type(report) == "table", "recovery returned no report")
 
-local firstPass =
-    destinationOK
-    and backupOK
-    and markerOK
-    and mountReport.preserved >= 1
-    and mountReport.incomplete == false
+    local mountReport = findMountReport(report, recoveryMount)
+    assert(mountReport, "recovery report omitted target mount")
 
-check(118, destinationOK)
-check(119, backupOK)
-check(120, markerOK)
-check(121,
-    mountReport.preserved >= 1)
-check(123,
-    mountReport.incomplete == false)
+    log("s=" .. tostring(mountReport.scanned))
+    log("p=" .. tostring(mountReport.preserved))
+    log("r=" .. tostring(mountReport.restored))
+    log("f=" .. tostring(mountReport.failed))
+    log("i=" .. tostring(mountReport.incomplete))
 
-if not firstPass then
+    local destinationOK =
+        sys.fs.exists(dst)
+        and readFile(dst) == "LIVE_NEW_DESTINATION"
+
+    local backupOK =
+        sys.fs.exists(backup)
+        and readFile(backup) == "ORIGINAL_BACKUP"
+
+    local markerOK = not sys.fs.exists(marker)
+
+    local firstPass =
+        destinationOK
+        and backupOK
+        and markerOK
+        and mountReport.preserved >= 1
+        and mountReport.incomplete == false
+
+    check(118, destinationOK)
+    check(119, backupOK)
+    check(120, markerOK)
+    check(121, mountReport.preserved >= 1)
+    check(123, mountReport.incomplete == false)
+
+    if firstPass then
+        local secondOK, secondReport = pcall(sys.fs.recover, recoveryMount, {
+            scope = dir, maxEntries = 64, maxDepth = 4,
+        })
+
+        assert(secondOK, "second recovery call failed: " .. tostring(secondReport))
+        local secondMount = findMountReport(secondReport, recoveryMount)
+        assert(secondMount, "second recovery report omitted target mount")
+
+        local secondStable =
+            secondMount.incomplete == false
+            and secondMount.preserved >= 1
+            and sys.fs.exists(dst)
+            and readFile(dst) == "LIVE_NEW_DESTINATION"
+            and sys.fs.exists(backup)
+            and readFile(backup) == "ORIGINAL_BACKUP"
+            and not sys.fs.exists(marker)
+
+        check(153, secondStable)
+        if not secondStable then failed = true end
+    else
+        failed = true
+        log("!first-pass:" .. dir)
+    end
+end, function(err)
+    return tostring(err)
+end)
+
+if not executionOK then
+    failed = true
     log("F")
-    log("!:" .. dir)
-    sys.proc.exit(1)
-    return
+    log("!execution:" .. dir)
+    log("E:" .. tostring(executionErr))
 end
 
-local secondOK, secondReport =
-    pcall(sys.fs.recover, recoveryMount, { scope = dir, maxEntries = 64, maxDepth = 4 })
-
-assert(secondOK,
-    "!")
-
-local secondMount =
-    findMountReport(secondReport, recoveryMount)
-
-assert(secondMount, "!")
-
-local secondStable =
-    secondMount.incomplete == false
-    and secondMount.preserved >= 1
-    and sys.fs.exists(dst)
-    and readFile(dst) == "LIVE_NEW_DESTINATION"
-    and sys.fs.exists(backup)
-    and readFile(backup) == "ORIGINAL_BACKUP"
-    and not sys.fs.exists(marker)
-
-check(153,
-    secondStable)
-
-if firstPass and secondStable then
-
+local cleanupCallOK, cleanupOK, cleanupErr = pcall(cleanupOwnedFixture)
+if not cleanupCallOK or cleanupOK ~= true then
+    failed = true
+    log("F")
+    log("!cleanup:" .. dir)
+    log("E:" .. tostring(cleanupCallOK and cleanupErr or cleanupOK))
 else
-    
-    sys.proc.exit(1)
+    log("cleanup=ok")
 end
 
-log("!:" .. dir)
-sys.proc.exit(0)
+if createdDir or sys.fs.exists(dir) then
+    failed = true
+    log("F")
+    log("!fixture-remains:" .. dir)
+end
+
+if failed then
+    sys.proc.exit(1)
+else
+    sys.proc.exit(0)
+end
